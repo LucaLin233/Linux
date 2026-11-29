@@ -117,7 +117,7 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/linux_s
 | 4 | `mise-setup.sh` | Mise、Python、Node.js 和依赖迁移 | 配置 Shell 集成及每周 Mise 自动更新 |
 | 5 | `tools-setup.sh` | NextTrace、Speedtest、htop、jq、tree 等 | 可能添加 NextTrace 第三方 APT 源 |
 | 6 | `docker-setup.sh` | Docker Engine、Compose、Buildx、日志轮转 | 添加 Docker 官方 APT 源并管理 Docker 服务 |
-| 7 | `auto-update-setup.sh` | 定时完整升级系统和内核 | 更新后需要重启时会等待 30 秒自动重启 |
+| 7 | `auto-update-setup.sh` | 定时完整升级系统和内核 | 更新后需要重启时会等待 30 秒自动重启；`/var/log/auto-update.log` 每周或超过 10M 时轮转，保留 4 份 |
 | 8 | `ssh-security.sh` | SSH 端口、Root 登录与认证策略 | 保留当前 `ListenAddress`，完整管理其余主配置；写入前显示 drop-in 冲突并再次确认 |
 
 `system-optimize.sh` 的 Zram 容量默认按 `min(ram, 8192)` 单调封顶，使用 zstd 和
@@ -241,6 +241,16 @@ run_linux_script "$RAW_BASE/system-customize.sh" sudo status
 run_linux_script "$RAW_BASE/system-customize.sh" sudo restore
 run_linux_script "$RAW_BASE/system-customize.sh" sudo restore initial
 run_linux_script "$RAW_BASE/system-customize.sh" sudo help
+```
+
+`auto-update-setup.sh` 的 `log-rotate` 只补 `/var/log/auto-update.log` 的轮转规则，不改
+Cron 时间、不执行更新，供已有主机补装。规则为 `weekly` 加 `maxsize 10M`、保留 4 份并压缩；
+10M 只在系统 logrotate 调度（通常是每日的 systemd timer 或 cron.daily）检查时才触发，不是
+实时截断。缺少 logrotate 时会先按发行版软件包补装。
+
+```bash
+RAW_BASE="https://raw.githubusercontent.com/LucaLin233/Linux/main/modules"
+run_linux_script "$RAW_BASE/auto-update-setup.sh" sudo log-rotate
 ```
 
 `restore` 会统一恢复 MOTD、Locale 和 XanMod 软件源文件；默认恢复上一次运行前状态，

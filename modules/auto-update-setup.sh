@@ -12,6 +12,7 @@ set -euo pipefail
 readonly UPDATE_SCRIPT="/root/auto-update.sh"
 readonly UPDATE_LOG="/var/log/auto-update.log"
 readonly UPDATE_LOCK="/var/lock/auto-update.lock"
+readonly UPDATE_LOGROTATE="/etc/logrotate.d/auto-update"
 
 readonly DEFAULT_CRON="0 2 * * 0"
 readonly CRON_COMMENT="# Auto-update managed by linux_setup"
@@ -197,6 +198,68 @@ configure_cron_job() {
 
     echo "自动更新任务: 已配置"
 }
+
+# === 日志轮转 ===
+# 更新脚本每次写日志都重新打开文件追加，因此用 logrotate 默认的 rename+create 不会丢日志。
+render_update_logrotate_rule() {
+    cat <<EOF
+$UPDATE_LOG {
+    weekly
+    maxsize 10M
+    rotate 4
+    compress
+    missingok
+    notifempty
+    create 0600 root root
+}
+EOF
+}
+
+install_update_log_rotation() (
+    local staged
+    staged=$(mktemp) || return 1
+    trap 'rm -f -- "$staged"' EXIT
+
+    if ! command -v logrotate >/dev/null 2>&1; then
+        log "安装 logrotate..." "info"
+        if ! apt-get install -y logrotate; then
+            log "logrotate 安装失败" "error"
+            return 1
+        fi
+    fi
+
+    if ! render_update_logrotate_rule > "$staged"; then
+        log "生成日志轮转规则失败" "error"
+        return 1
+    fi
+    # 先在 /tmp 校验规则，损坏的规则不进入 /etc/logrotate.d。
+    if ! logrotate -d "$staged" >/dev/null; then
+        log "日志轮转规则校验失败" "error"
+        return 1
+    fi
+
+    # 备份放在 STATE_DIR：/etc/logrotate.d 中的副本会被 logrotate 当成重复配置。
+    install -d -m 0700 "$STATE_DIR" || return 1
+    if [[ ! -e "$STATE_DIR/logrotate.initial-backup" && ! -e "$STATE_DIR/logrotate.initial-absent" ]]; then
+        if [[ -e "$UPDATE_LOGROTATE" ]]; then
+            cp -a -- "$UPDATE_LOGROTATE" "$STATE_DIR/logrotate.initial-backup" || return 1
+        else
+            install -m 0600 /dev/null "$STATE_DIR/logrotate.initial-absent" || return 1
+        fi
+    fi
+    rm -f -- "$STATE_DIR/logrotate.previous-backup" "$STATE_DIR/logrotate.previous-absent"
+    if [[ -e "$UPDATE_LOGROTATE" ]]; then
+        cp -a -- "$UPDATE_LOGROTATE" "$STATE_DIR/logrotate.previous-backup" || return 1
+    else
+        install -m 0600 /dev/null "$STATE_DIR/logrotate.previous-absent" || return 1
+    fi
+
+    if ! install -D -m 0644 "$staged" "$UPDATE_LOGROTATE"; then
+        log "写入日志轮转规则失败：$UPDATE_LOGROTATE" "error"
+        return 1
+    fi
+    echo "日志轮转: $UPDATE_LOG 每周或超过 10M 时轮转，保留 4 份"
+)
 
 # === 更新脚本生成 ===
 create_update_script() {
@@ -483,12 +546,18 @@ show_update_summary() {
     echo "  APT 锁等待: 最长 $((APT_LOCK_TIMEOUT / 60)) 分钟"
     echo "  更新方式: apt-get full-upgrade（包含内核更新）"
     echo "  自动重启: 检测到需重启或新内核后，等待 ${REBOOT_DELAY} 秒"
-    echo "  更新日志: $UPDATE_LOG"
+    echo "  更新日志: $UPDATE_LOG（每周或超过 10M 轮转，保留 4 份）"
 }
 
 # === 主流程 ===
 main() {
     require_root
+
+    # 最小安装入口：只补日志轮转规则，不改 Cron 时间、不执行更新。
+    if [[ "${1:-}" == "log-rotate" ]]; then
+        install_update_log_rotation
+        return
+    fi
 
     local command
     for command in apt-get crontab flock fuser systemctl mktemp find sort dpkg install cp; do
@@ -526,6 +595,7 @@ main() {
     fi
 
     install_update_schedule "$cron_schedule" "$UPDATE_SCRIPT" || exit 1
+    install_update_log_rotation || exit 1
 
     show_update_summary
 
