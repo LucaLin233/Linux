@@ -120,6 +120,30 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/linux_s
 | 7 | `auto-update-setup.sh` | 定时完整升级系统和内核 | 更新后需要重启时会等待 30 秒自动重启 |
 | 8 | `ssh-security.sh` | SSH 端口、Root 登录与认证策略 | 保留当前 `ListenAddress`，完整管理其余主配置；写入前显示 drop-in 冲突并再次确认 |
 
+`system-optimize.sh` 的 Zram 容量默认按 `min(ram, 8192)` 单调封顶，使用 zstd 和
+swap priority 100。纯 Zram 主机在激活前关闭 zswap 并设置 `vm.swappiness=100`、
+`vm.page-cluster=0`。已有交换页的设备只写入待生效配置，不执行 `swapoff`。
+
+检测到磁盘 swap 时视为混合模式，默认保留宿主原有全局 VM 策略，不写这些 sysctl，也不接管
+zswap 文件；运行时仍有磁盘 swap 就仍算混合，即使 fstab 已改为 `noauto`。有控制终端时会显示
+磁盘 swap 与 zswap 状态并询问是否切换为纯 Zram，默认保留；无人值守只报告，不迁移。确认后先
+成功配置 Zram，再写入下次开机的纯 Zram sysctl 与关闭 zswap 的配置，并把 `/etc/fstab` 中开机
+启用的磁盘 swap 行改为 `noauto`（保留设备与其它项），同时留下一份精确备份和恢复命令。当前
+运行的磁盘 swap 不会 `swapoff`，重启后才成为纯 Zram。该迁移只处理 fstab 来源：systemd 原生
+`.swap` unit 优先于 fstab，其他启动管理者也可能另行激活，这些来源不会被改动或算作已迁移。
+同一次启动内重跑时，如果磁盘 swap 仍在使用，模块会报告等待重启并跳过旧策略撤回，不会把
+`noauto` 误当成已经切换完成。
+
+保留混合时，如果发现本模块旧版生成的 `99-zram.conf`、关闭 zswap 的服务与两个 drop-in，会再
+询问是否撤回并交还宿主；只删除带本模块标记的文件，宿主自定义配置保留。撤回与迁移都只改持久
+配置，本轮不切换运行中的 zswap/VM 值。
+
+fstab 迁移不在 `restore` 的自动回滚范围内，避免普通运行覆盖后续手工修改。迁移时会打印使用
+本地脚本的 `sudo bash ./system-optimize.sh restore-swap <备份名>` 命令；该子命令只把对应备份
+里的 fstab 磁盘 swap 开机条目恢复回来，不动 VM/zswap 策略，也不执行 `swapon`/`swapoff`。若
+迁移后 fstab 还有其它改动，它会拒绝自动恢复并给出备份路径。恢复成功后同时清除本次启动的
+迁移待重启状态。它不依赖 PATH 中的同名入口，务必使用当前仓库的该脚本。
+
 当前只有 `mise-setup` 声明 `zsh-setup` 为强依赖；其他模块可以单独执行。
 SSH 模块要求系统已安装并运行 `openssh-server`；精简镜像请先执行 `sudo apt install -y openssh-server`。
 Docker 模块会按发行版自动选择 Docker 官方 Debian 或 Ubuntu APT 仓库。
@@ -394,6 +418,11 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/tools/x
 脚本先执行只读规划，再检测 x86-64 psABI 并选择适合的 XanMod 包。独立工具保留动态 codename
 探测；系统定制模块仍使用其原有发行版策略。不支持、非 amd64、x86-64-v1，或目标包和正式仓库文件
 已经安全有效时，不要求 `--yes`。只有确需修改时才使用 `[y/N]`；无 TTY 必须显式传入 `--yes`。
+
+x86-64-v2 安装 `x64v2` 包，v3 和 v4 都安装 `x64v3` 包（XanMod 不提供 x64v4），v1 不支持。bookworm
+仓库只有 LTS 分支（没有 MAIN），因此 bookworm 选择 `linux-xanmod-lts-x64v2` 或
+`linux-xanmod-lts-x64v3`；trixie 和 noble 使用 MAIN 的 `linux-xanmod-x64v2` 或
+`linux-xanmod-x64v3`。查询 APT 候选版本时固定 `LC_ALL=C`，避免中文 Locale 下输出被翻译。
 
 生产环境中的正式 keyring、传统 list、Deb822 source 必须是 `root:root`、`0644` 的普通文件；测试模式
 要求当前测试 UID/GID 和同样的 `0644`。内容正确但类型、owner 或 mode 不安全仍会判定无效，只能在

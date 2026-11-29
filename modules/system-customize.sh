@@ -2453,10 +2453,11 @@ package_is_installed() {
         grep -qx "installed"
 }
 
-get_running_xanmod_package() {
+get_running_xanmod_psabi() {
     case "$(uname -r)" in
-        *-x64v3-xanmod*) echo "linux-xanmod-x64v3" ;;
-        *-x64v2-xanmod*) echo "linux-xanmod-x64v2" ;;
+        *-x64v4-xanmod*) echo "v4" ;;
+        *-x64v3-xanmod*) echo "v3" ;;
+        *-x64v2-xanmod*) echo "v2" ;;
         *) return 1 ;;
     esac
 }
@@ -2477,7 +2478,8 @@ detect_x86_64_psabi_level() {
             if (has("lm") && has("cmov") && has("cx8") && has("fpu") &&
                 has("fxsr") && has("mmx") && has("syscall") && has("sse2")) level = 1
             if (level == 1 && has("cx16") && has("lahf_lm") && has("popcnt") &&
-                has("sse4_1") && has("sse4_2") && has("ssse3")) level = 2
+                has("sse4_1") && has("sse4_2") && has("ssse3") &&
+                (has("pni") || has("sse3"))) level = 2
             if (level == 2 && has("avx") && has("avx2") && has("bmi1") &&
                 has("bmi2") && has("f16c") && has("fma") &&
                 (has("abm") || has("lzcnt")) && has("movbe") && has("xsave")) level = 3
@@ -2491,11 +2493,18 @@ detect_x86_64_psabi_level() {
 }
 
 get_xanmod_package_for_psabi_level() {
+    local suffix
+
     case "$1" in
-        v4|v3) echo "linux-xanmod-x64v3" ;;
-        v2) echo "linux-xanmod-x64v2" ;;
+        v4|v3) suffix="x64v3" ;;
+        v2) suffix="x64v2" ;;
         *) return 1 ;;
     esac
+    if [[ "${2:-}" == "bookworm" ]]; then
+        echo "linux-xanmod-lts-$suffix"
+    else
+        echo "linux-xanmod-$suffix"
+    fi
 }
 
 detect_xanmod_package() {
@@ -2506,7 +2515,7 @@ detect_xanmod_package() {
         if [[ "$psabi_level" == "v1" ]]; then
             return 2
         fi
-        get_xanmod_package_for_psabi_level "$psabi_level"
+        get_xanmod_package_for_psabi_level "$psabi_level" "${1:-}"
     else
         return $?
     fi
@@ -4848,6 +4857,7 @@ reset_xanmod_plan() {
 
 resolve_xanmod_plan() {
     local detect_status=0
+    local running_psabi=""
 
     reset_xanmod_plan
     XANMOD_PLAN_CODENAME=$(get_os_codename || true)
@@ -4869,7 +4879,8 @@ resolve_xanmod_plan() {
     fi
 
     detect_status=0
-    XANMOD_PLAN_TARGET_PACKAGE=$(detect_xanmod_package) || detect_status=$?
+    running_psabi=$(get_running_xanmod_psabi || true)
+    XANMOD_PLAN_TARGET_PACKAGE=$(detect_xanmod_package "$XANMOD_PLAN_CODENAME") || detect_status=$?
     case "$detect_status" in
         0)
             XANMOD_PLAN_PSABI=$(detect_x86_64_psabi_level || true)
@@ -4877,17 +4888,22 @@ resolve_xanmod_plan() {
         2)
             XANMOD_PLAN_ACTION="skip"
             XANMOD_PLAN_PSABI="v1"
-            XANMOD_PLAN_REASON="当前 CPU 仅达到 x86-64-v1，XanMod MAIN 至少需要 x86-64-v2"
+            XANMOD_PLAN_REASON="当前 CPU 仅达到 x86-64-v1，不在本脚本支持的 x86-64-v2/v3/v4 范围"
             return 0
             ;;
         3)
-            XANMOD_PLAN_TARGET_PACKAGE=$(get_running_xanmod_package || true)
-            if [[ -z "$XANMOD_PLAN_TARGET_PACKAGE" ]]; then
-                XANMOD_PLAN_ACTION="skip"
-                XANMOD_PLAN_REASON="无法读取 CPU 指令集，且当前没有可作为兼容性证据的 XanMod 分支"
-                return 0
-            fi
-            XANMOD_PLAN_PSABI="unknown-running-compatible"
+            case "$running_psabi" in
+                v2|v3|v4)
+                    XANMOD_PLAN_TARGET_PACKAGE=$(get_xanmod_package_for_psabi_level \
+                        "$running_psabi" "$XANMOD_PLAN_CODENAME")
+                    XANMOD_PLAN_PSABI="unknown-running-compatible"
+                    ;;
+                *)
+                    XANMOD_PLAN_ACTION="skip"
+                    XANMOD_PLAN_REASON="无法读取 CPU 指令集，且当前没有可作为兼容性证据的 XanMod 分支"
+                    return 0
+                    ;;
+            esac
             ;;
         *)
             XANMOD_PLAN_ACTION="skip"
@@ -4933,7 +4949,7 @@ show_xanmod_plan_result() {
             echo "  发行版代号: $XANMOD_PLAN_CODENAME"
             echo "  目标包: $XANMOD_PLAN_TARGET_PACKAGE"
             case "$XANMOD_PLAN_PSABI" in
-                unknown-running-compatible) echo "  CPU psABI: 无法读取；沿用当前运行分支" ;;
+                unknown-running-compatible) echo "  CPU psABI: 无法读取；按当前运行内核级别选择目标包" ;;
                 "") ;;
                 *) echo "  CPU psABI: x86-64-$XANMOD_PLAN_PSABI" ;;
             esac
@@ -5018,7 +5034,7 @@ install_xanmod() {
         return 1
     fi
 
-    if ! policy_output=$(apt-cache policy "$XANMOD_PLAN_TARGET_PACKAGE"); then
+    if ! policy_output=$(LC_ALL=C apt-cache policy "$XANMOD_PLAN_TARGET_PACKAGE"); then
         error "无法查询 XanMod 候选版本"
         abort_xanmod_install_transaction || true
         return 1
@@ -5055,10 +5071,10 @@ install_xanmod() {
 show_xanmod_status() {
     local psabi_level=""
     local recommended_package=""
-    local running_package=""
     local source_file=""
     local installed_packages=""
     local codename=""
+    local running_psabi=""
     local repository_supported=true
 
     codename=$(get_os_codename || true)
@@ -5072,21 +5088,26 @@ show_xanmod_status() {
     echo "  当前架构: $(dpkg --print-architecture) / $(uname -m)"
     echo "  当前内核: $(uname -r)"
 
+    running_psabi=$(get_running_xanmod_psabi || true)
     if psabi_level=$(detect_x86_64_psabi_level); then
         echo "  CPU psABI: x86-64-$psabi_level"
-        recommended_package=$(get_xanmod_package_for_psabi_level "$psabi_level" || true)
+        recommended_package=$(get_xanmod_package_for_psabi_level "$psabi_level" "$codename" || true)
     else
         case $? in
-            2) echo "  CPU psABI: x86-64-v1（MAIN 不支持）" ;;
-            *) echo "  CPU psABI: 无法确认" ;;
+            2) echo "  CPU psABI: x86-64-v1（不在支持范围）" ;;
+            *)
+                echo "  CPU psABI: 无法确认"
+                case "$running_psabi" in
+                    v2|v3|v4) recommended_package=$(get_xanmod_package_for_psabi_level "$running_psabi" "$codename" || true) ;;
+                esac
+                ;;
         esac
     fi
 
-    running_package=$(get_running_xanmod_package || true)
-    if [[ -n "$running_package" ]]; then
-        echo "  当前运行包: $running_package"
+    if [[ -n "$running_psabi" ]]; then
+        echo "  当前运行分支: x86-64-$running_psabi"
     else
-        echo "  当前运行包: 无（当前为非 XanMod 内核）"
+        echo "  当前运行分支: 无（当前为非 XanMod 内核）"
     fi
 
     if [[ "$repository_supported" != "true" ]]; then
@@ -5095,8 +5116,6 @@ show_xanmod_status() {
     else
         if [[ -n "$recommended_package" ]]; then
             echo "  推荐包: $recommended_package"
-        elif [[ -n "$running_package" ]]; then
-            echo "  推荐包: 无法检测；当前运行包可作为兼容性证据"
         else
             echo "  推荐包: 无"
         fi

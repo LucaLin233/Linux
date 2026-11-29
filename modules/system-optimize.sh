@@ -123,6 +123,9 @@ init_module_paths() {
         THP_CONFIG="/etc/tmpfiles.d/90-linux-setup-thp.conf"
         STATE_DIR="/var/lib/linux-setup/system-optimize"
         SYSFS_ROOT="/sys"
+        FSTAB="/etc/fstab"
+        OS_RELEASE_FILE="/etc/os-release"
+        RUN_STATE_DIR="/run/linux-setup/system-optimize"
     else
         [[ -n "$test_root" ]] || module_path_error "LINUX_SETUP_TEST_ROOT 不能为空"
         [[ "$test_root" == /* ]] || module_path_error "LINUX_SETUP_TEST_ROOT 必须是绝对路径"
@@ -146,22 +149,29 @@ init_module_paths() {
         THP_CONFIG="${LINUX_SETUP_THP_CONFIG:-}"
         STATE_DIR="${LINUX_SETUP_STATE_DIR:-}"
         SYSFS_ROOT="${LINUX_SETUP_SYSFS_ROOT:-}"
+        FSTAB="${LINUX_SETUP_FSTAB:-$(dirname "$ZRAM_CONFIG")/fstab}"
+        OS_RELEASE_FILE="${LINUX_SETUP_OS_RELEASE:-$(dirname "$ZRAM_CONFIG")/os-release}"
 
         require_test_leaf_path LINUX_SETUP_ZRAM_CONFIG "$ZRAM_CONFIG" "$real_root"
         require_test_leaf_path LINUX_SETUP_SYSCTL_CONFIG "$SYSCTL_CONFIG" "$real_root"
         require_test_leaf_path LINUX_SETUP_THP_CONFIG "$THP_CONFIG" "$real_root"
         require_test_directory_path LINUX_SETUP_STATE_DIR "$STATE_DIR" "$real_root"
         require_test_directory_path LINUX_SETUP_SYSFS_ROOT "$SYSFS_ROOT" "$real_root"
-        SYSTEM_TUNING_CONFIG="$(dirname "$ZRAM_CONFIG")/sysctl.d/99-system-optimize.conf"
+        require_test_leaf_path LINUX_SETUP_FSTAB "$FSTAB" "$real_root"
+        require_test_leaf_path LINUX_SETUP_OS_RELEASE "$OS_RELEASE_FILE" "$real_root"
+        SYSTEM_TUNING_CONFIG="$(dirname "$SYSCTL_CONFIG")/99-system-optimize.conf"
         JOURNALD_DROPIN="$(dirname "$ZRAM_CONFIG")/journald.conf.d/90-linux-setup.conf"
+        RUN_STATE_DIR="$real_root/run/linux-setup/system-optimize"
     fi
 
+    FSTAB_MIGRATION_PENDING="$RUN_STATE_DIR/fstab-migration.pending"
     ZSWAP_SERVICE_CONFIG="$(dirname "$ZRAM_CONFIG")/system/linux-setup-disable-zswap.service"
     ZRAM_SWAP_DROPIN="$(dirname "$ZRAM_CONFIG")/system/dev-zram0.swap.d/90-linux-setup-zswap.conf"
     SWAP_TARGET_DROPIN="$(dirname "$ZRAM_CONFIG")/system/swap.target.d/90-linux-setup-zswap.conf"
 
     if [[ "${LINUX_SETUP_TEST_MODE:-}" == "1" ]]; then
         require_test_derived_leaf SYSTEM_TUNING_CONFIG "$SYSTEM_TUNING_CONFIG" "$real_root"
+        require_test_derived_path RUN_STATE_DIR "$RUN_STATE_DIR" "$real_root"
         require_test_derived_leaf JOURNALD_DROPIN "$JOURNALD_DROPIN" "$real_root"
         require_test_derived_leaf ZSWAP_SERVICE_CONFIG "$ZSWAP_SERVICE_CONFIG" "$real_root"
         require_test_derived_leaf ZRAM_SWAP_DROPIN "$ZRAM_SWAP_DROPIN" "$real_root"
@@ -169,7 +179,8 @@ init_module_paths() {
     fi
 
     readonly ZRAM_CONFIG SYSCTL_CONFIG SYSTEM_TUNING_CONFIG JOURNALD_DROPIN THP_CONFIG \
-        STATE_DIR SYSFS_ROOT ZSWAP_SERVICE_CONFIG ZRAM_SWAP_DROPIN SWAP_TARGET_DROPIN
+        STATE_DIR RUN_STATE_DIR FSTAB_MIGRATION_PENDING SYSFS_ROOT FSTAB OS_RELEASE_FILE \
+        ZSWAP_SERVICE_CONFIG ZRAM_SWAP_DROPIN SWAP_TARGET_DROPIN
 }
 
 init_module_paths
@@ -514,6 +525,273 @@ get_zram_active_algorithm() {
     ' "$path"
 }
 
+# 只把交换设备名和类型投影出来；/dev/zram* 不算作宿主磁盘 swap。
+# 同时检查 /etc/fstab 的 swap 类型，覆盖“已配置但本次启动未激活”的磁盘 swap。
+non_zram_swap_present() {
+    local name
+
+    while read -r name _; do
+        [[ "$name" == "NAME" || -z "$name" ]] && continue
+        [[ "$name" == /dev/zram* ]] && continue
+        return 0
+    done < <(swapon --noheadings --show=NAME 2>/dev/null || true)
+
+    if fstab_auto_disk_swap_present; then
+        return 0
+    fi
+
+    return 1
+}
+
+# 只有 fstab 中仍带 auto 的磁盘 swap 才算“开机启用”；noauto 行重启后不会激活。
+fstab_auto_disk_swap_present() {
+    [[ -r "$FSTAB" ]] || return 1
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ {
+            noauto = 0
+            count = split($4, options, ",")
+            for (i = 1; i <= count; i++) {
+                if (options[i] == "noauto") noauto = 1
+            }
+            if (!noauto) found = 1
+        }
+        END { exit !found }
+    ' "$FSTAB"
+}
+
+# 只判断能否真正打开控制终端；节点可读写不代表当前进程有 tty。
+zram_interactive() {
+    ( : <>/dev/tty ) 2>/dev/null
+}
+
+confirm_switch_to_pure_zram() {
+    local choice
+
+    printf '检测到磁盘 swap 与 Zram 共存。是否切换为纯 Zram（重启后生效，默认保留）？[y/N]: ' >/dev/tty
+    read -r choice </dev/tty || return 1
+    [[ "$choice" =~ ^[Yy]$ ]]
+}
+
+# 只删除本模块带标记的旧策略文件；宿主自己的 sysctl/drop-in 不动。
+zram_legacy_policy_present() {
+    local target
+
+    if [[ -f "$SYSCTL_CONFIG" ]] &&
+        grep -Fq 'Zram 相关内核参数：由 system-optimize.sh 自动生成' "$SYSCTL_CONFIG"; then
+        return 0
+    fi
+    for target in "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        if [[ -f "$target" ]] &&
+            grep -Fq '由 system-optimize.sh 自动生成' "$target"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+confirm_retract_legacy_policy() {
+    local choice
+
+    printf '检测到本模块旧的 Zram 全局策略设置。是否撤回并交还宿主（默认保留）？[y/N]: ' >/dev/tty
+    read -r choice </dev/tty || return 1
+    [[ "$choice" =~ ^[Yy]$ ]]
+}
+
+# 只删本模块标记文件；部分删除时列出残留，不声称设置仍原样保留。
+retract_legacy_zram_policy() {
+    local target
+    local residual=""
+
+    if [[ -f "$SYSCTL_CONFIG" ]] &&
+        grep -Fq 'Zram 相关内核参数：由 system-optimize.sh 自动生成' "$SYSCTL_CONFIG"; then
+        rm -f "$SYSCTL_CONFIG" || residual="$residual $SYSCTL_CONFIG"
+    fi
+    if [[ -f "$ZSWAP_SERVICE_CONFIG" ]] &&
+        grep -Fq '由 system-optimize.sh 自动生成' "$ZSWAP_SERVICE_CONFIG"; then
+        # 停止 RemainAfterExit 纠偏 unit 不会改写 zswap 运行值。
+        systemctl stop linux-setup-disable-zswap.service >/dev/null 2>&1 || true
+    fi
+    for target in "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        if [[ -f "$target" ]] &&
+            grep -Fq '由 system-optimize.sh 自动生成' "$target"; then
+            rm -f "$target" || residual="$residual $target"
+        fi
+    done
+    if [[ -n "$residual" ]]; then
+        log "旧 Zram 策略只删除了部分文件，仍残留：$residual" "error"
+        return 1
+    fi
+    if ! systemctl daemon-reload; then
+        log "旧策略文件已删除，但 daemon-reload 失败" "error"
+        return 1
+    fi
+    log "已撤回本模块旧的 Zram 全局策略；运行中的 zswap/VM 值本轮未改，重启后按宿主策略" "info"
+}
+
+# 持久化纯 Zram 开机配置，但不改变当前运行值。
+prepare_pure_zram_boot_config() {
+    local swappiness="$1"
+
+    if ! write_zram_sysctl_config "$swappiness"; then
+        log "纯 Zram sysctl 配置写入失败" "error"
+        return 1
+    fi
+    if ! write_zswap_config; then
+        log "关闭 zswap 的开机配置写入失败" "error"
+        return 1
+    fi
+    if ! systemctl daemon-reload; then
+        log "纯 Zram 开机配置写入后 daemon-reload 失败" "error"
+        return 1
+    fi
+}
+
+# 无本轮前态的目标跳过；任一目标恢复失败返回 1。
+rollback_pure_zram_boot_config() {
+    local target
+    local status=0
+
+    for target in "$SYSCTL_CONFIG" "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        restore_managed_file "$target" previous || status=$?
+        (( status == 0 || status == 2 )) || return 1
+        status=0
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
+# 把 fstab 中开机启用的磁盘 swap 渲染为 noauto；迁移和 restore-swap 共用同一结果。
+render_fstab_swap_noauto() {
+    awk '
+        /^[[:space:]]*(#|$)/ { print; next }
+        NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ {
+            noauto = 0
+            count = split($4, options, ",")
+            for (i = 1; i <= count; i++) {
+                if (options[i] == "noauto") noauto = 1
+            }
+            if (!noauto) {
+                updated = ""
+                for (i = 1; i <= count; i++) {
+                    if (options[i] == "auto") continue
+                    updated = updated (updated == "" ? "" : ",") options[i]
+                }
+                $4 = updated == "" ? "noauto" : updated ",noauto"
+                print
+                next
+            }
+        }
+        { print $0 }
+    ' "$1"
+}
+
+restore_fstab_swap_backup() {
+    local requested="$1"
+    local backup
+    local expected
+    local target_dir
+    local temp_path
+
+    case "$requested" in
+        */*) backup="$requested" ;;
+        *) backup="$STATE_DIR/$requested" ;;
+    esac
+    case "$(basename "$backup")" in
+        fstab.before-zram-migration.*) ;;
+        *)
+            log "不是本模块的 fstab 迁移备份：$requested" "error"
+            return 1
+            ;;
+    esac
+    if [[ "$(dirname "$backup")" != "$STATE_DIR" || ! -f "$backup" || -L "$backup" ]]; then
+        log "找不到可信的 fstab 迁移备份：$backup" "error"
+        return 1
+    fi
+
+    if cmp -s "$backup" "$FSTAB"; then
+        if ! rm -f "$FSTAB_MIGRATION_PENDING"; then
+            log "无法清除本次启动的迁移待重启状态：$FSTAB_MIGRATION_PENDING" "error"
+            return 1
+        fi
+        echo "fstab 已是该备份内容，无需恢复"
+        return 0
+    fi
+
+    # 由该备份渲染出的迁移结果；只有当前 fstab 与它逐字节一致才回写，避免覆盖迁移后的新增项。
+    expected=$(mktemp) || return 1
+    if ! render_fstab_swap_noauto "$backup" > "$expected"; then
+        rm -f "$expected"
+        log "无法渲染 fstab 迁移结果" "error"
+        return 1
+    fi
+    if ! cmp -s "$FSTAB" "$expected"; then
+        rm -f "$expected"
+        log "当前 fstab 与该备份的迁移结果不一致（迁移后可能还有其他改动），无法自动恢复；备份：$backup" "error"
+        log "请对比当前 /etc/fstab 与该备份后手工处理，未改动任何文件" "warn"
+        return 1
+    fi
+
+    target_dir=$(dirname "$FSTAB")
+    temp_path=$(mktemp "$target_dir/.fstab.restore.XXXXXX") || {
+        rm -f "$expected"
+        return 1
+    }
+    if ! cp -a "$backup" "$temp_path" ||
+        ! chmod --reference="$FSTAB" "$temp_path" ||
+        ! chown --reference="$FSTAB" "$temp_path" ||
+        ! mv -f "$temp_path" "$FSTAB"; then
+        rm -f "$temp_path" "$expected"
+        log "恢复 fstab 失败，未完成替换；备份：$backup" "error"
+        return 1
+    fi
+    rm -f "$expected"
+    if ! rm -f "$FSTAB_MIGRATION_PENDING"; then
+        log "已恢复 fstab，但无法清除本次启动的迁移待重启状态：$FSTAB_MIGRATION_PENDING" "error"
+        return 1
+    fi
+    echo "已恢复该备份中的 fstab 磁盘 swap 开机条目；运行中的 swap 未改动，重启后生效"
+}
+
+migrate_fstab_swap_to_noauto() {
+    local backup
+    local target_dir
+    local temp_path
+
+    # 每次迁移独占一份精确备份，仅用于人工恢复，不自动覆盖可能已再改动的 fstab。
+    backup=$(mktemp "$STATE_DIR/fstab.before-zram-migration.XXXXXX") || return 1
+    if ! cp -a "$FSTAB" "$backup"; then
+        rm -f "$backup"
+        log "无法备份 fstab，未做任何迁移" "error"
+        return 1
+    fi
+    target_dir=$(dirname "$FSTAB")
+    temp_path=$(mktemp "$target_dir/.fstab.zram.XXXXXX") || return 1
+    if ! render_fstab_swap_noauto "$FSTAB" > "$temp_path"; then
+        rm -f "$temp_path"
+        log "生成新的 fstab 失败，原文件未改动" "error"
+        return 1
+    fi
+    if ! chmod --reference="$FSTAB" "$temp_path" ||
+        ! chown --reference="$FSTAB" "$temp_path"; then
+        rm -f "$temp_path"
+        log "无法保持 fstab 的 owner/mode，未做任何迁移" "error"
+        return 1
+    fi
+    if ! mv -f "$temp_path" "$FSTAB"; then
+        rm -f "$temp_path"
+        log "替换 fstab 失败，原文件保持不变" "error"
+        return 1
+    fi
+    if ! install -D -m 0600 /dev/null "$FSTAB_MIGRATION_PENDING"; then
+        log "无法记录本次启动的 fstab 迁移待重启状态：$FSTAB_MIGRATION_PENDING" "warn"
+    fi
+    log "已将 /etc/fstab 中开机启用的磁盘 swap 置为 noauto；当前运行中的磁盘 swap 仍在使用，重启后才生效" "info"
+    log "systemd 原生 .swap 优先于 fstab，其他启动管理者也可能另行激活；本模块不处理这些来源" "warn"
+    log "fstab 备份：$backup；恢复：sudo bash ./system-optimize.sh restore-swap $(basename "$backup")" "info"
+    return 0
+}
+
 # === Zswap 控制 ===
 zswap_parameter_path() {
     printf '%s/module/zswap/parameters/%s\n' "$SYSFS_ROOT" "$1"
@@ -797,12 +1075,13 @@ setup_zswap() {
     local state
     local restart_ok=true
 
+    # 每次进入都重新采集：快照失败时直接返回，调用方只回滚已写的 generator/sysctl。
     if ! capture_zswap_state; then
         log "zswap 运行快照保存失败；本轮不写 zswap 配置、不重启服务" "error"
         show_zswap_status
         return 1
     fi
-
+    ZSWAP_TOUCHED_ROUND=1
     if ! write_zswap_config; then
         log "zswap 控制文件写入失败" "error"
         show_zswap_status
@@ -850,26 +1129,13 @@ setup_zswap() {
 
 # === Zram 配置 ===
 get_optimal_zram_config() {
-    local mem_mb="$1"
-    local zram_size
-
-    # 纯 zram 部署：各档位统一 swappiness=100，优先使用压缩内存而不是磁盘 swap。
-    if (( mem_mb <= 512 )); then
-        zram_size="ram * 2"
-    elif (( mem_mb <= 1024 )); then
-        zram_size="ram * 1.5"
-    elif (( mem_mb <= 4096 )); then
-        zram_size="ram"
-    else
-        zram_size="min(ram / 2, 8192)"
-    fi
-
-    echo "${zram_size},100"
+    # 单调容量：随内存增长不下降，8 GiB 封顶，避免大内存主机生成过大的逻辑设备。
+    # 纯 zram 部署统一 swappiness=100；混合磁盘 swap 是否沿用该策略由 setup_zram 判断。
+    echo "min(ram, 8192),100"
 }
 
-write_zram_config() {
+write_zram_generator_config() {
     local zram_size="$1"
-    local swappiness="$2"
 
     if ! cat > "$ZRAM_CONFIG" <<EOF
 # Zram 配置：由 system-optimize.sh 自动生成
@@ -882,6 +1148,10 @@ EOF
         log "写入 Zram 配置失败：$ZRAM_CONFIG" "error"
         return 1
     fi
+}
+
+write_zram_sysctl_config() {
+    local swappiness="$1"
 
     if ! cat > "$SYSCTL_CONFIG" <<EOF
 # Zram 相关内核参数：由 system-optimize.sh 自动生成
@@ -936,6 +1206,7 @@ get_zram_sysctl_value() {
 zram_config_matches() {
     local target_size="$1"
     local target_swappiness="$2"
+    local swap_policy="${3:-pure}"
     local current_size
     local current_swappiness
     local page_cluster
@@ -944,25 +1215,28 @@ zram_config_matches() {
     is_zram_active || return 1
 
     current_size=$(get_zram_config_value "zram-size" || true)
-    current_swappiness=$(get_zram_sysctl_value "vm.swappiness" || true)
-    page_cluster=$(get_zram_sysctl_value "vm.page-cluster" || true)
-
     [[ "$current_size" == "$target_size" ]] || return 1
-    [[ "$current_swappiness" == "$target_swappiness" ]] || return 1
-    [[ "$page_cluster" == "0" ]] || return 1
 
-    # 旧版本会写 kernel.zswap.enabled；该键不存在于多数内核，重新渲染后不得残留。
-    if grep -Fq 'kernel.zswap.enabled' "$SYSCTL_CONFIG" 2>/dev/null; then
-        return 1
+    # 混合磁盘 swap 时全局 VM 策略归宿主，本模块不要求自己那份 sysctl/zswap 配置。
+    if [[ "$swap_policy" == "pure" ]]; then
+        current_swappiness=$(get_zram_sysctl_value "vm.swappiness" || true)
+        page_cluster=$(get_zram_sysctl_value "vm.page-cluster" || true)
+        [[ "$current_swappiness" == "$target_swappiness" ]] || return 1
+        [[ "$page_cluster" == "0" ]] || return 1
+
+        # 旧版本会写 kernel.zswap.enabled；该键不存在于多数内核，重新渲染后不得残留。
+        if grep -Fq 'kernel.zswap.enabled' "$SYSCTL_CONFIG" 2>/dev/null; then
+            return 1
+        fi
+
+        zswap_config_matches || return 1
+
+        zswap_state=$(get_zswap_state)
+        case "$zswap_state" in
+            disabled | unavailable) ;;
+            *) return 1 ;;
+        esac
     fi
-
-    zswap_config_matches || return 1
-
-    zswap_state=$(get_zswap_state)
-    case "$zswap_state" in
-        disabled | unavailable) ;;
-        *) return 1 ;;
-    esac
 
     return 0
 }
@@ -1034,138 +1308,53 @@ zram_kernel_module_available() {
     [[ -d "$SYSFS_ROOT/module/zram" ]] || modprobe zram >/dev/null 2>&1
 }
 
-get_ubuntu_kernel_meta_package() {
-    local version_id=""
-    local kernel_version
-
-    kernel_version=$(uname -r)
-    if [[ -r /etc/os-release ]]; then
-        # shellcheck disable=SC1091  # /etc/os-release is provided by the target OS, not this repository.
-        . /etc/os-release
-        version_id="${VERSION_ID:-}"
-    fi
-
-    case "$kernel_version" in
-        *-generic)
-            case "$version_id" in
-                22.04)
-                    if [[ "$kernel_version" == 5.15.*-generic ]]; then
-                        echo "linux-image-generic"
-                    else
-                        echo "linux-image-generic-hwe-22.04"
-                    fi
-                    ;;
-                24.04)
-                    echo "linux-image-generic"
-                    ;;
-                *)
-                    return 1
-                    ;;
-            esac
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
-ensure_ubuntu_kernel_meta_package() {
-    local meta_package
-
-    meta_package=$(get_ubuntu_kernel_meta_package || true)
-    [[ -n "$meta_package" ]] || return 1
-
-    if dpkg-query -W -f='${db:Status-Status}' "$meta_package" 2>/dev/null |
-        grep -qx "installed"; then
-        return 0
-    fi
-
-    if ! apt-cache show --no-all-versions "$meta_package" >/dev/null 2>&1; then
-        log "当前软件源没有 Ubuntu 内核元包：$meta_package" "warn"
-        return 1
-    fi
-
-    log "为确保后续内核持续包含 Zram，安装内核元包：$meta_package" "warn"
-    log "该元包可能同时安装 linux-firmware、CPU 微码及其他内核运行依赖" "warn"
-
-    if ! NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive \
-        apt-get install -y --no-install-recommends "$meta_package"; then
-        log "Ubuntu 内核元包安装失败；当前内核的 Zram 配置仍将继续" "warn"
-        return 1
-    fi
-
-    log "Ubuntu 内核元包已就绪，后续内核升级将自动携带 modules-extra" "info"
-}
-
 ensure_zram_kernel_module() {
     local os_id=""
     local kernel_version
     local extra_package
-    local meta_package=""
     local apt_status=0
-    local -a kernel_packages=()
 
     kernel_version=$(uname -r)
-    if [[ -r /etc/os-release ]]; then
-        # shellcheck disable=SC1091  # /etc/os-release is provided by the target OS, not this repository.
-        . /etc/os-release
+    if [[ -r "$OS_RELEASE_FILE" ]]; then
+        # shellcheck disable=SC1090  # 测试模式可把该路径指向隔离根。
+        . "$OS_RELEASE_FILE"
         os_id="${ID:-}"
     fi
 
+    # 模块可用就直接返回：不再为“未来升级”安装任何元包。
     if zram_kernel_module_available; then
-        if [[ "$os_id" == "ubuntu" ]]; then
-            ensure_ubuntu_kernel_meta_package ||
-                log "未能配置 Ubuntu 完整内核元包；未来内核升级后可能需要再次补充 modules-extra" "warn"
-        fi
         return 0
     fi
 
-    if [[ "$os_id" == "ubuntu" ]]; then
-        extra_package="linux-modules-extra-${kernel_version}"
-
-        if ! apt-cache show --no-all-versions "$extra_package" >/dev/null 2>&1; then
-            log "当前软件源没有 $extra_package" "warn"
-        else
-            kernel_packages+=("$extra_package")
-
-            # 精简 VPS 常安装 linux-image-virtual，它不会依赖 modules-extra。
-            # 同时安装对应的完整 image 元包，确保后续内核升级自动携带 Zram 模块。
-            meta_package=$(get_ubuntu_kernel_meta_package || true)
-            if [[ -n "$meta_package" ]] &&
-                apt-cache show --no-all-versions "$meta_package" >/dev/null 2>&1; then
-                kernel_packages+=("$meta_package")
-                log "为确保后续内核持续包含 Zram，安装内核元包：$meta_package" "warn"
-                log "该元包可能同时安装 linux-firmware、CPU 微码及其他内核运行依赖" "warn"
-            else
-                meta_package=""
-                log "未找到适用的完整内核元包；仅修复当前内核的 Zram 模块" "warn"
-            fi
-
-            log "当前 Ubuntu 内核缺少 Zram 模块，安装：${kernel_packages[*]}" "warn"
-            NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive \
-                apt-get install -y --no-install-recommends "${kernel_packages[@]}" || apt_status=$?
-            depmod -a "$kernel_version" >/dev/null 2>&1 || true
-
-            if zram_kernel_module_available; then
-                if (( apt_status != 0 )); then
-                    log "Zram 模块包已就绪，继续修复未完成的 dpkg 配置..." "warn"
-                    if ! DEBIAN_FRONTEND=noninteractive dpkg --configure -a; then
-                        log "dpkg 配置修复失败，请先修复软件包状态" "error"
-                        return 1
-                    fi
-                fi
-
-                if [[ -n "$meta_package" ]]; then
-                    log "Ubuntu 内核元包已就绪，后续内核升级将自动携带 modules-extra" "info"
-                fi
-                log "Zram 内核模块已就绪" "info"
-                return 0
-            fi
-        fi
+    if [[ "$os_id" != "ubuntu" ]]; then
+        log "当前内核 $kernel_version 不提供 Zram 模块，已跳过 Zram，且不会安装 systemd-zram-generator" "warn"
+        return 1
     fi
 
-    log "当前内核 $kernel_version 不提供 Zram 模块，已跳过 Zram，且不会安装 systemd-zram-generator" "warn"
-    return 1
+    # 只补当前运行内核 ABI；不安装 GA/HWE 元包，避免与 cloud/HWE 内核轨道错配。
+    extra_package="linux-modules-extra-${kernel_version}"
+    if ! apt-cache show --no-all-versions "$extra_package" >/dev/null 2>&1; then
+        log "当前软件源没有 $extra_package，无法为当前内核补齐 Zram 模块" "warn"
+        return 1
+    fi
+
+    log "当前 Ubuntu 内核缺少 Zram 模块，仅安装当前 ABI 的模块包：$extra_package" "warn"
+    NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends "$extra_package" || apt_status=$?
+    depmod -a "$kernel_version" >/dev/null 2>&1 || true
+
+    if ! zram_kernel_module_available; then
+        log "安装 $extra_package 后当前内核仍不提供 Zram 模块" "error"
+        return 1
+    fi
+    if (( apt_status != 0 )); then
+        log "Zram 模块包已就绪，继续修复未完成的 dpkg 配置..." "warn"
+        if ! DEBIAN_FRONTEND=noninteractive dpkg --configure -a; then
+            log "dpkg 配置修复失败，请先修复软件包状态" "error"
+            return 1
+        fi
+    fi
+    log "Zram 内核模块已就绪" "info"
 }
 
 install_zram_generator() {
@@ -1190,15 +1379,18 @@ start_zram() {
         return 1
     fi
 
-    if ! systemctl start systemd-zram-setup@zram0.service; then
-        log "systemd-zram-setup@zram0 服务启动失败" "error"
+    # zram-generator 生成的 dev-zram0.swap 通过 Requires/After 拉起 setup unit；
+    # 只启动 systemd-zram-setup@zram0.service 只会格式化设备，不会进入 swap。
+    # 本模块的 drop-in 让 zswap 纠偏服务在 swap 激活前运行。
+    if ! systemctl start dev-zram0.swap; then
+        log "dev-zram0.swap 启动失败" "error"
         return 1
     fi
 
     sleep 2
 
     if ! is_zram_active; then
-        log "Zram 服务未正常激活" "error"
+        log "Zram 交换区未正常激活" "error"
         return 1
     fi
 }
@@ -1207,10 +1399,17 @@ write_pending_marker() {
     local content="$1"
     local pending_file="$2"
 
+    # 既有标记代表更早一轮尚待生效的状态，不能被本轮结果覆盖。
+    if [[ -e "$pending_file" ]]; then
+        log "保留既有待重建标记，不改写本轮结果：$pending_file" "warn"
+        return 0
+    fi
+
     if ! printf '%s\n' "$content" > "$pending_file"; then
         log "无法记录待重建状态：$pending_file" "error"
         return 1
     fi
+    PENDING_WRITTEN_ROUND=1
 }
 
 clear_pending_marker() {
@@ -1223,7 +1422,89 @@ clear_pending_marker() {
     fi
 }
 
-setup_zram() {
+# 0=已恢复，1=部分失败；不 swapoff，也不停仍有交换页的设备。
+rollback_zram_round() {
+    local swap_policy="$1"
+    local target
+    local status
+    local rollback_failed=false
+    local restored=false
+
+    status=0
+    restore_managed_file "$ZRAM_CONFIG" previous || status=$?
+    (( status == 0 )) && restored=true
+    (( status == 0 || status == 2 )) || rollback_failed=true
+
+    if [[ "$swap_policy" == "pure" ]]; then
+        if [[ "${SYSCTL_TOUCHED_ROUND:-0}" == "1" ]]; then
+            status=0
+            restore_managed_file "$SYSCTL_CONFIG" previous || status=$?
+            (( status == 0 )) && restored=true
+            (( status == 0 || status == 2 )) || rollback_failed=true
+        fi
+
+        if [[ "${ZSWAP_TOUCHED_ROUND:-0}" == "1" ]]; then
+            # 先停纠偏 unit，避免文件恢复后它仍把 zswap 关回去。
+            systemctl stop linux-setup-disable-zswap.service >/dev/null 2>&1 || true
+            for target in "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+                status=0
+                restore_managed_file "$target" previous || status=$?
+                (( status == 0 )) && restored=true
+                (( status == 0 || status == 2 )) || rollback_failed=true
+            done
+
+            if ! restore_zswap_state previous; then
+                log "Zram 回滚未能恢复 zswap 运行值" "error"
+                rollback_failed=true
+            fi
+        fi
+
+        if [[ "${VM_APPLIED_ROUND:-0}" == "1" ]] &&
+            ! restore_sysctl_values "$STATE_DIR/zram.previous-runtime"; then
+            log "Zram 回滚未能恢复 vm.swappiness/page-cluster 运行值" "error"
+            rollback_failed=true
+        fi
+    fi
+
+    if [[ "$restored" == "true" ]] && ! systemctl daemon-reload; then
+        log "Zram 回滚后 daemon-reload 失败" "error"
+        rollback_failed=true
+    fi
+
+    # 只删除本轮新写的标记；更早的待生效状态保持原样。
+    if [[ "${PENDING_WRITTEN_ROUND:-0}" == "1" ]]; then
+        rm -f "$STATE_DIR/zram-reconfigure.pending" || rollback_failed=true
+    fi
+
+    # 只处理本轮停掉的原有交换区，此时文件已恢复为旧配置。
+    if [[ "${ZRAM_STOPPED_ROUND:-0}" == "1" ]]; then
+        if is_zram_active; then
+            local used
+            used=$(get_zram_used_bytes || true)
+            if [[ ! "$used" =~ ^[0-9]+$ ]] || (( used > 0 )); then
+                log "回滚后 Zram 已有交换页或无法确认，未自动停用新设备；旧配置已恢复，请安全重启后生效" "error"
+                rollback_failed=true
+            elif ! systemctl stop dev-zram0.swap; then
+                log "回滚时停止新配置的 Zram 交换区失败" "error"
+                rollback_failed=true
+            fi
+        fi
+        if [[ "$rollback_failed" != "true" ]] && ! systemctl start dev-zram0.swap; then
+            log "回滚后未能重新启动原有 Zram 交换区，请人工检查 swap 状态" "error"
+            rollback_failed=true
+        fi
+    fi
+
+    if [[ "$rollback_failed" == "true" ]]; then
+        log "Zram 回滚部分失败；备份与运行快照已保留" "error"
+        return 1
+    fi
+    return 0
+}
+
+# 0=完成，4=在改动受管状态前中止（调用方不回滚）。
+setup_zram_apply() {
+    local swap_policy="$1"
     local mem_mb
     local config
     local zram_size
@@ -1233,90 +1514,104 @@ setup_zram() {
     local actual_size
     local active=false
     local device_matches=false
-    local degraded=false
     local used_known=true
     local keys_file
     local pending_file="$STATE_DIR/zram-reconfigure.pending"
 
     mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-
     if [[ ! "$mem_mb" =~ ^[0-9]+$ ]] || (( mem_mb <= 0 )); then
         log "无法获取系统内存大小，跳过 Zram 配置" "error"
-        return 1
+        return 4
     fi
 
-    config=$(get_optimal_zram_config "$mem_mb")
-    # 表达式自身含逗号（min(ram / 2, 8192)），必须从最后一个逗号切分。
+    config=$(get_optimal_zram_config)
+    # 表达式自身含逗号（min(ram, 8192)），必须从最后一个逗号切分。
     zram_size="${config%,*}"
     swappiness="${config##*,}"
     if [[ ! "$swappiness" =~ ^[0-9]+$ ]]; then
         log "无法解析 Zram swappiness：$config" "error"
-        return 1
+        return 4
     fi
 
     echo "检测到内存: ${mem_mb}MB"
     echo "目标 Zram: ${zram_size}，swappiness=${swappiness}"
 
-    # 是否重建只取决于设备运行态（disksize/算法/priority），必须在覆盖原配置之前判断。
-    # 配置文件文本不能作判据：延迟重建后配置已等于目标，设备仍是旧容量。
+    if [[ "$swap_policy" == "mixed" ]]; then
+        echo "检测到非 Zram 交换设备：保留宿主现有全局 swap 策略，本模块不写 VM sysctl、不管理 zswap"
+    fi
+
+    # 依赖先于受管配置：模块或生成器不可用时直接返回，不改配置与运行值。
+    if ! install_zram_generator; then
+        log "Zram 内核模块或 systemd-zram-generator 不可用" "error"
+        show_swap_status
+        return 4
+    fi
+
+    if [[ "$swap_policy" == "pure" ]]; then
+        keys_file=$(mktemp) || return 4
+        if ! printf 'vm.swappiness\nvm.page-cluster\n' > "$keys_file" ||
+            ! capture_sysctl_values "$keys_file" "$STATE_DIR/zram.previous-runtime"; then
+            log "无法保存 Zram sysctl 运行值" "error"
+            rm -f "$keys_file"
+            return 4
+        fi
+        rm -f "$keys_file"
+        if [[ ! -f "$STATE_DIR/zram.initial-runtime" ]] &&
+            ! install -m 0600 "$STATE_DIR/zram.previous-runtime" "$STATE_DIR/zram.initial-runtime"; then
+            log "无法保存 Zram sysctl 初始运行值" "error"
+            return 4
+        fi
+    fi
+
+    # 是否重建只取决于设备运行态，必须在覆盖原配置之前判断。
     if zram_device_config_matches "$zram_size"; then
         device_matches=true
     fi
 
-    # zswap 纠偏先于软件包检查：包安装失败不应让 zswap 保持开启。
-    if ! setup_zswap; then
-        log "zswap 未能确认关闭；继续配置 sysctl 与 Zram" "warn"
-        degraded=true
-    fi
-
-    keys_file=$(mktemp) || return 1
-    if ! printf 'vm.swappiness\nvm.page-cluster\n' > "$keys_file"; then
-        rm -f "$keys_file"
-        return 1
-    fi
-    if ! capture_sysctl_values "$keys_file" "$STATE_DIR/zram.previous-runtime"; then
-        log "无法保存 Zram sysctl 运行值" "error"
-        degraded=true
-    elif [[ ! -f "$STATE_DIR/zram.initial-runtime" ]]; then
-        if ! install -m 0600 "$STATE_DIR/zram.previous-runtime" \
-            "$STATE_DIR/zram.initial-runtime"; then
-            log "无法保存 Zram sysctl 初始运行值" "error"
-            degraded=true
-        fi
-    fi
-    rm -f "$keys_file"
-
-    if ! write_zram_config "$zram_size" "$swappiness"; then
+    if ! write_zram_generator_config "$zram_size"; then
         log "Zram 配置写入失败，本次不重建设备" "error"
         show_swap_status
         return 1
     fi
-    if ! apply_zram_sysctl; then
-        log "Zram sysctl 未能立即生效" "warn"
-        degraded=true
+    if [[ "$swap_policy" == "pure" ]]; then
+        SYSCTL_TOUCHED_ROUND=1
+        if ! write_zram_sysctl_config "$swappiness"; then
+            log "Zram sysctl 配置写入失败，本次不重建设备" "error"
+            show_swap_status
+            return 1
+        fi
     fi
 
-    if ! install_zram_generator; then
-        log "Zram 内核模块或 systemd-zram-generator 不可用" "error"
-        show_swap_status
+    if [[ "$swap_policy" == "pure" ]] && ! setup_zswap; then
+        log "zswap 未能确认关闭，停止本轮 Zram 变更" "error"
         return 1
     fi
 
     if [[ "$device_matches" == "true" ]]; then
         current_size=$(get_zram_size)
-        if zram_config_matches "$zram_size" "$swappiness"; then
-            echo "Zram: ${current_size:-已启用}（配置已生效）"
-        else
-            echo "Zram: ${current_size:-已启用}（设备无需重建，配置已写入）"
-        fi
-        # 运行态已确证匹配，此前的待重建标记才失效。
-        if ! clear_pending_marker "$pending_file"; then
-            degraded=true
-        fi
-        show_swap_status
-        if [[ "$degraded" == "true" ]]; then
+        if ! zram_config_matches "$zram_size" "$swappiness" "$swap_policy"; then
+            log "Zram 设备运行态已匹配，但受管持久配置未完全匹配" "error"
+            show_swap_status
             return 1
         fi
+        # VM 运行值在设备激活且配置复核通过后才应用。
+        if [[ "$swap_policy" == "pure" ]]; then
+            VM_APPLIED_ROUND=1
+            if ! apply_zram_sysctl; then
+                log "Zram sysctl 未能立即生效" "error"
+                show_swap_status
+                return 1
+            fi
+        fi
+        if [[ "$swap_policy" == "pure" ]]; then
+            echo "Zram: ${current_size:-已启用}（配置已生效）"
+        else
+            echo "Zram: ${current_size:-已启用}（配置已生效，沿用宿主 swap 策略）"
+        fi
+        if ! clear_pending_marker "$pending_file"; then
+            return 1
+        fi
+        show_swap_status
         return 0
     fi
 
@@ -1332,29 +1627,50 @@ setup_zram() {
     if [[ "$active" == "true" && "$used_known" == "false" ]]; then
         log "无法确认 Zram 已用交换页，按不安全处理：本次不重建设备" "error"
         if ! write_pending_marker "used-unknown" "$pending_file"; then
-            degraded=true
+            return 1
+        fi
+        if [[ "$swap_policy" == "pure" ]]; then
+            VM_APPLIED_ROUND=1
+            if ! apply_zram_sysctl; then
+                log "Zram sysctl 未能立即生效" "error"
+                show_swap_status
+                return 1
+            fi
         fi
         show_swap_status
-        return 1
+        # 保留本轮写入的待生效配置，不触发回滚；状态按降级上报。
+        return 3
     fi
 
     # Zram 已有交换页时不强制 swapoff，避免低内存机器触发 OOM。
     if [[ "$active" == "true" ]] && (( used_bytes > 0 )); then
         log "当前 Zram 已使用 ${used_bytes} 字节 Swap；新配置将在下次重启后生效" "warn"
         if ! write_pending_marker "used-bytes=${used_bytes}" "$pending_file"; then
-            degraded=true
-        fi
-        show_swap_status
-        if [[ "$degraded" == "true" ]]; then
             return 1
         fi
+        if [[ "$swap_policy" == "pure" ]]; then
+            VM_APPLIED_ROUND=1
+            if ! apply_zram_sysctl; then
+                log "Zram sysctl 未能立即生效" "error"
+                show_swap_status
+                return 1
+            fi
+        fi
+        show_swap_status
         return 0
     fi
 
     if [[ "$active" == "true" ]]; then
-        log "停止未使用的现有 Zram 服务以应用新配置..." "info"
+        log "停止未使用的现有 Zram 交换区以应用新配置..." "info"
+        # 先停 swap（swapoff），再停 setup unit 触发 --reset-device。
+        if ! systemctl stop dev-zram0.swap; then
+            log "停止 dev-zram0.swap 失败，不再继续重建" "error"
+            show_swap_status
+            return 1
+        fi
+        ZRAM_STOPPED_ROUND=1
         if ! systemctl stop systemd-zram-setup@zram0.service; then
-            log "停止 Zram 服务失败，不再继续重建" "error"
+            log "停止 systemd-zram-setup@zram0.service 失败，不再继续重建" "error"
             show_swap_status
             return 1
         fi
@@ -1370,56 +1686,159 @@ setup_zram() {
     if ! zram_device_config_matches "$zram_size"; then
         log "Zram 重建后运行容量/算法/priority 与目标不符" "error"
         if ! write_pending_marker "runtime-mismatch" "$pending_file"; then
-            degraded=true
+            return 1
         fi
         show_swap_status
         return 1
     fi
-    if ! clear_pending_marker "$pending_file"; then
-        degraded=true
-    fi
-    actual_size=$(get_zram_size)
-    echo "Zram: ${actual_size:-已启用}（zstd，swappiness=${swappiness}）"
-    show_swap_status
-    if [[ "$degraded" == "true" ]]; then
+    if ! zram_config_matches "$zram_size" "$swappiness" "$swap_policy"; then
+        log "Zram 重建后受管配置与运行态不一致" "error"
+        if ! write_pending_marker "runtime-config-mismatch" "$pending_file"; then
+            return 1
+        fi
+        show_swap_status
         return 1
     fi
+    if [[ "$swap_policy" == "pure" ]]; then
+        VM_APPLIED_ROUND=1
+        if ! apply_zram_sysctl; then
+            log "Zram sysctl 未能立即生效" "error"
+            show_swap_status
+            return 1
+        fi
+    fi
+    if ! clear_pending_marker "$pending_file"; then
+        return 1
+    fi
+    actual_size=$(get_zram_size)
+    if [[ "$swap_policy" == "pure" ]]; then
+        echo "Zram: ${actual_size:-已启用}（zstd，swappiness=${swappiness}）"
+    else
+        echo "Zram: ${actual_size:-已启用}（zstd，沿用宿主 swap 策略）"
+    fi
+    show_swap_status
     return 0
+}
+
+setup_zram() {
+    local status=0
+    local swap_policy="pure"
+    local migrate_to_pure=false
+    local retract_legacy=false
+
+    ZSWAP_TOUCHED_ROUND=0
+    SYSCTL_TOUCHED_ROUND=0
+    VM_APPLIED_ROUND=0
+    PENDING_WRITTEN_ROUND=0
+    ZRAM_STOPPED_ROUND=0
+    if non_zram_swap_present; then
+        swap_policy="mixed"
+        show_swap_status
+        awk '
+            /^[[:space:]]*(#|$)/ { next }
+            NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ { print "  fstab swap: " $1 " " $4 }
+        ' "$FSTAB" 2>/dev/null || true
+        if [[ -e "$FSTAB_MIGRATION_PENDING" ]]; then
+            log "本次启动已完成 fstab 迁移；运行中的磁盘 swap 仍在使用，重启后才成为纯 Zram；跳过旧策略撤回" "warn"
+        elif ! zram_interactive; then
+            if zram_legacy_policy_present; then
+                log "无人值守：保留磁盘 swap 与宿主 swap 策略，不迁移；旧版 zswap 纠偏文件/VM sysctl 继承原状态，不修改" "warn"
+            else
+                log "无人值守：保留磁盘 swap 与宿主 swap 策略，不迁移" "warn"
+            fi
+        elif fstab_auto_disk_swap_present && confirm_switch_to_pure_zram; then
+            migrate_to_pure=true
+        elif zram_legacy_policy_present && confirm_retract_legacy_policy; then
+            retract_legacy=true
+        elif ! fstab_auto_disk_swap_present; then
+            log "fstab 没有可迁移的自动启用条目；当前仍有磁盘 swap（可能由 native .swap、卷或云管理器管理）；保持混合，不改这些来源" "warn"
+        fi
+    fi
+
+    setup_zram_apply "$swap_policy" || status=$?
+    if (( status == 0 )) && [[ "$migrate_to_pure" == "true" ]]; then
+        local boot_config
+        boot_config=$(get_optimal_zram_config)
+        if ! prepare_pure_zram_boot_config "${boot_config##*,}"; then
+            if rollback_pure_zram_boot_config; then
+                log "已恢复本轮开始前的受管开机配置" "warn"
+            else
+                log "本轮准备的纯 Zram 开机配置回滚不完整，请检查受管文件与备份" "error"
+            fi
+            return 1
+        fi
+        if ! migrate_fstab_swap_to_noauto; then
+            log "fstab 未完成迁移" "error"
+            if rollback_pure_zram_boot_config; then
+                log "已恢复本轮开始前的受管开机配置" "warn"
+            else
+                log "本轮准备的纯 Zram 开机配置回滚不完整，请检查受管文件与备份" "error"
+            fi
+            return 1
+        fi
+        echo "已准备纯 Zram 开机配置；当前磁盘 swap 与 VM 运行值未改动，重启后生效"
+        return 0
+    fi
+    if [[ "$retract_legacy" == "true" ]]; then
+        if (( status != 0 )); then
+            log "Zram 配置未成功，跳过撤回旧 Zram 策略" "warn"
+        else
+            retract_legacy_zram_policy || return 1
+        fi
+    fi
+    (( status == 0 )) && return 0
+    if (( status == 3 )); then
+        log "无法确认 Zram 已用交换页；保留待生效配置并等待安全重启" "warn"
+        return 1
+    fi
+    if (( status == 4 )); then
+        return 1
+    fi
+
+    log "Zram 配置失败，恢复本轮开始前的受管配置与运行值（不 swapoff）" "warn"
+    rollback_zram_round "$swap_policy" ||
+        log "Zram 回滚未完全成功，请检查备份与运行状态" "error"
+    return 1
 }
 
 # === 通用系统调优 ===
 setup_system_tuning() {
-    local file_max
     local temp_file
 
-    file_max=$(cat /proc/sys/fs/file-max 2>/dev/null || echo 0)
-    [[ "$file_max" =~ ^[0-9]+$ ]] || file_max=0
-    (( file_max < 1048576 )) && file_max=1048576
-
     temp_file=$(mktemp) || return 1
-    cat > "$temp_file" <<EOF
+    if ! cat > "$temp_file" <<'EOF'
 # 由 system-optimize.sh 自动生成。
 # Headless VPS 在 Kernel Panic 后等待 30 秒自动重启。
 kernel.panic = 30
-
-# 不降低管理员已经设置的更高系统文件句柄上限。
-fs.file-max = $file_max
 EOF
-
-    capture_sysctl_values "$temp_file" "$STATE_DIR/system-tuning.previous-runtime" || {
+    then
+        log "生成系统 sysctl 配置失败" "error"
         rm -f "$temp_file"
         return 1
-    }
-    if [[ ! -f "$STATE_DIR/system-tuning.initial-runtime" ]]; then
-        install -m 0600 "$STATE_DIR/system-tuning.previous-runtime" \
-            "$STATE_DIR/system-tuning.initial-runtime" || {
-            rm -f "$temp_file"
-            return 1
-        }
     fi
 
-    install -D -m 0644 "$temp_file" "$SYSTEM_TUNING_CONFIG"
+    # 读取当前运行值作为本轮回滚依据；旧快照里的 fs.file-max 仍可被 restore 使用。
+    if ! capture_sysctl_values "$temp_file" "$STATE_DIR/system-tuning.previous-runtime"; then
+        log "无法保存系统 sysctl 运行值" "error"
+        rm -f "$temp_file"
+        return 1
+    fi
+    if [[ ! -f "$STATE_DIR/system-tuning.initial-runtime" ]]; then
+        if ! install -m 0600 "$STATE_DIR/system-tuning.previous-runtime" \
+            "$STATE_DIR/system-tuning.initial-runtime"; then
+            log "无法保存系统 sysctl 初始运行值" "error"
+            rm -f "$temp_file"
+            return 1
+        fi
+    fi
+
+    if ! install -D -m 0644 "$temp_file" "$SYSTEM_TUNING_CONFIG"; then
+        log "写入系统 sysctl 配置失败：$SYSTEM_TUNING_CONFIG" "error"
+        rm -f "$temp_file"
+        return 1
+    fi
     rm -f "$temp_file"
+
     if ! sysctl -p "$SYSTEM_TUNING_CONFIG" >/dev/null; then
         restore_managed_file "$SYSTEM_TUNING_CONFIG" previous || true
         restore_sysctl_values "$STATE_DIR/system-tuning.previous-runtime"
@@ -1845,6 +2264,16 @@ main() {
     if (( EUID != 0 )); then
         log "需要 root 权限运行" "error"
         exit 1
+    fi
+
+    # 只恢复 fstab 开机条目，不依赖整机优化所需的 apt/swapon/systemctl。
+    if [[ "$action" == "restore-swap" ]]; then
+        if (( $# != 2 )); then
+            log "用法：sudo bash ./system-optimize.sh restore-swap <备份名或路径>" "error"
+            exit 1
+        fi
+        restore_fstab_swap_backup "$2" || exit 1
+        return
     fi
 
     local command_name
