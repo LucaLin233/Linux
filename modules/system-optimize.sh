@@ -773,7 +773,7 @@ migrate_fstab_swap_to_noauto() {
     fi
     log "已将 /etc/fstab 中开机启用的磁盘 swap 置为 noauto；当前运行中的磁盘 swap 仍在使用，重启后才生效" "info"
     log "systemd 原生 .swap 优先于 fstab，其他启动管理者也可能另行激活；本模块不处理这些来源" "warn"
-    log "fstab 备份：$backup；恢复：system-optimize.sh restore-swap $(basename "$backup")" "info"
+    log "fstab 备份：$backup；恢复：sudo bash ./system-optimize.sh restore-swap $(basename "$backup")" "info"
     return 0
 }
 
@@ -2233,6 +2233,16 @@ main() {
         exit 1
     fi
 
+    # 只恢复 fstab 开机条目，不依赖整机优化所需的 apt/swapon/systemctl。
+    if [[ "$action" == "restore-swap" ]]; then
+        if (( $# != 2 )); then
+            log "用法：sudo bash ./system-optimize.sh restore-swap <备份名或路径>" "error"
+            exit 1
+        fi
+        restore_fstab_swap_backup "$2" || exit 1
+        return
+    fi
+
     local command_name
     for command_name in apt-cache apt-get awk depmod dpkg dpkg-query fuser modprobe \
         swapon systemctl timedatectl uname cp install dirname sysctl cmp; do
@@ -2244,15 +2254,6 @@ main() {
 
     export SYSTEMD_PAGER=""
     export PAGER=""
-
-    if [[ "$action" == "restore-swap" ]]; then
-        if (( $# != 2 )); then
-            log "用法：system-optimize.sh restore-swap <备份名或路径>" "error"
-            exit 1
-        fi
-        restore_fstab_swap_backup "$2" || exit 1
-        return
-    fi
 
     if [[ "$action" == "restore" ]]; then
         if (( $# > 2 )); then
