@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="cf2a4f8dfe2fe26bff5509cdaee56d9e0816fafd0594251b02e892201af5c4d5"
+readonly MOTD_PAYLOAD_SHA256="47ebdac4dcbc001868e79aa550426c8bb32d273b09ad188f2fd6ad73c2ef712a"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -1735,23 +1735,114 @@ motd_write_payload(){ local destination="$1"; install -m 0755 /dev/stdin "$desti
 
 export LC_ALL=C
 
-hostname_value=$(hostname)
+hostname_value=$(hostname 2>/dev/null)
+[[ -n "$hostname_value" ]] || hostname_value=$(uname -n)
 kernel=$(uname -r)
+architecture=$(uname -m)
 
-uptime_value=$(uptime -p 2>/dev/null | sed 's/^up //')
-if [[ -z "$uptime_value" ]]; then
-    uptime_value=$(uptime | sed -E 's/.*up[[:space:]]+//; s/,[[:space:]]+[0-9]+ user.*//')
+uptime_seconds=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
+if [[ -n "$uptime_seconds" ]]; then
+    uptime_value=$(awk -v total="$uptime_seconds" 'BEGIN {
+        days=int(total/86400)
+        hours=int(total%86400/3600)
+        minutes=int(total%3600/60)
+        if (days > 0) {
+            if (hours > 0) printf "%d 天 %d 小时", days, hours
+            else printf "%d 天", days
+        } else if (hours > 0) {
+            printf "%d 小时 %d 分", hours, minutes
+        } else if (minutes > 0) {
+            printf "%d 分", minutes
+        } else {
+            printf "不到 1 分"
+        }
+    }')
+else
+    uptime_value=$(uptime 2>/dev/null | sed -E 's/.*up[[:space:]]+//; s/,[[:space:]]+[0-9]+ user.*//')
+fi
+[[ -n "$uptime_value" ]] || uptime_value=-
+
+system_value=$(awk -F= '
+    /^NAME=/ { name=$2; gsub(/^"|"$/, "", name) }
+    /^VERSION_ID=/ { version=$2; gsub(/^"|"$/, "", version) }
+    END {
+        sub(/ GNU\/Linux$/, "", name)
+        if (name != "") printf "%s%s", name, (version != "" ? " " version : "")
+    }
+' /etc/os-release 2>/dev/null)
+[[ -n "$system_value" ]] || system_value=$(uname -s)
+
+cpu_model=-
+cpu_count_text=""
+cpu_count=0
+cpu_threads=
+cpu_cores=
+cpu_sockets=
+cpu_virtualized=0
+if command -v lscpu >/dev/null 2>&1; then
+    cpu_meta=$(LC_ALL=C lscpu 2>/dev/null | awk -F: '
+        function clean(value) { gsub(/^[ \t]+|[ \t]+$/, "", value); return value }
+        /^Model name:/ { model=clean($2) }
+        /^CPU\(s\):/ { cpus=clean($2) }
+        /^Thread\(s\) per core:/ { threads=clean($2) }
+        /^Core\(s\) per socket:/ { cores=clean($2) }
+        /^Socket\(s\):/ { sockets=clean($2) }
+        /^Hypervisor vendor:/ { virtualized=1 }
+        END { printf "%s|%s|%s|%s|%s|%d", model, cpus, threads, cores, sockets, virtualized }
+    ')
+    IFS='|' read -r cpu_model cpu_count cpu_threads cpu_cores cpu_sockets cpu_virtualized <<< "$cpu_meta"
+fi
+if [[ -z "$cpu_model" || "$cpu_model" == - ]]; then
+    cpu_model=$(awk -F: '
+        /^model name[ \t]*:/ || /^Model[ \t]*:/ { sub(/^[ \t]+/, "", $2); print $2; exit }
+    ' /proc/cpuinfo 2>/dev/null)
+fi
+[[ -n "$cpu_model" ]] || cpu_model=$architecture
+cpu_model=$(printf '%s' "$cpu_model" | sed -E 's/[[:space:]]+/ /g; s/[[:space:]]*\((R|TM)\)//g; s/[[:space:]]+[0-9]+-Core//; s/[[:space:]]+CPU[[:space:]]+@.*$//; s/[[:space:]]+Processor$//')
+if [[ ! "$cpu_count" =~ ^[0-9]+$ ]] || (( cpu_count == 0 )); then
+    cpu_count=$(awk '/^processor[ \t]*:/ { count++ } END { print count + 0 }' /proc/cpuinfo 2>/dev/null)
+fi
+if [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
+    if [[ "$cpu_virtualized" == 1 ]]; then
+        cpu_count_text="（$cpu_count vCPU）"
+    elif [[ "$cpu_threads" =~ ^[0-9]+$ && "$cpu_cores" =~ ^[0-9]+$ && "$cpu_sockets" =~ ^[0-9]+$ ]]; then
+        physical_cores=$((cpu_cores * cpu_sockets))
+        if (( cpu_threads > 0 && physical_cores > 0 && physical_cores * cpu_threads == cpu_count )); then
+            if (( cpu_threads > 1 )); then
+                cpu_count_text="（$physical_cores 核 $cpu_count 线程）"
+            else
+                cpu_count_text="（$physical_cores 核）"
+            fi
+        else
+            cpu_count_text="（$cpu_count 逻辑核）"
+        fi
+    else
+        cpu_count_text="（$cpu_count 逻辑核）"
+    fi
 fi
 
 ESC=$'\033'
 RESET="${ESC}[0m"
-BLUE_BG="${ESC}[44;37m"
-ITALIC_DIM="${ESC}[2;3;37m"
-LABEL="${ESC}[1;36m"
-VALUE="${ESC}[37m"
-GREEN="${ESC}[32m"
-ORANGE="${ESC}[33m"
-RED="${ESC}[31m"
+FG_RESET="${ESC}[39m"
+TEXT="${ESC}[38;2;248;248;242m"
+LABEL="${ESC}[38;2;168;181;217m"
+DIM="${ESC}[38;2;183;191;219m"
+HOST="${ESC}[38;2;139;233;253m"
+RULE="${ESC}[38;2;130;183;255m"
+SYSTEM="${ESC}[38;2;166;227;161m"
+DOT="${ESC}[38;2;166;227;161m"
+CPU="${ESC}[38;2;255;184;108m"
+ARCH="${ESC}[38;2;214;172;255m"
+UPTIME="${ESC}[38;2;186;194;222m"
+LOAD="${ESC}[38;2;137;220;235m"
+TRACK="${ESC}[38;2;83;91;120m"
+SECTION="${ESC}[38;2;98;114;164m"
+BOLD="${ESC}[1m"
+GREEN="${ESC}[38;2;80;250;123m"
+YELLOW="${ESC}[38;2;241;250;140m"
+RED="${ESC}[38;5;203m"
+
+BAR_CELLS=6
 
 pick_color() {
     local percent="$1"
@@ -1776,13 +1867,40 @@ pick_color() {
     if (( percent_int >= high )); then
         printf '%s' "$RED"
     elif (( percent_int >= low )); then
-        printf '%s' "$ORANGE"
+        printf '%s' "$YELLOW"
     else
         printf '%s' "$GREEN"
     fi
 }
 
-load_average=$(awk '{printf "%.2f %.2f %.2f", $1, $2, $3}' /proc/loadavg)
+make_bar() {
+    local filled="$1"
+    local color="$2"
+    local i
+    local bar=""
+
+    for (( i = 0; i < BAR_CELLS; i++ )); do
+        if (( i < filled )); then
+            bar+="${color}━"
+        else
+            bar+="${TRACK}─"
+        fi
+    done
+    printf '%s' "$bar"
+}
+
+bar_fill() {
+    local percent="$1"
+    awk -v value="$percent" -v cells="$BAR_CELLS" 'BEGIN {
+        filled=int(value * cells / 100 + 0.5)
+        if (filled > cells) filled=cells
+        if (filled < 0) filled=0
+        printf "%d", filled
+    }'
+}
+
+load_average=$(awk '{printf "%.2f / %.2f / %.2f", $1, $2, $3}' /proc/loadavg 2>/dev/null)
+[[ -n "$load_average" ]] || load_average=-
 
 memory_raw=$(awk '
     /^MemTotal:/     { total=$2 }
@@ -1792,28 +1910,45 @@ memory_raw=$(awk '
         percent=(total > 0) ? used/total*100 : 0
         printf "%.1f|%.1f|%.1f", used/1048576, total/1048576, percent
     }
-' /proc/meminfo)
+' /proc/meminfo 2>/dev/null)
 
-memory_used="${memory_raw%%|*}G"
-memory_rest="${memory_raw#*|}"
-memory_total="${memory_rest%%|*}G"
-memory_percent="${memory_raw##*|}"
-memory_color=$(pick_color "$memory_percent" "memory")
+if [[ -n "$memory_raw" ]]; then
+    memory_used="${memory_raw%%|*}G"
+    memory_rest="${memory_raw#*|}"
+    memory_total="${memory_rest%%|*}G"
+    memory_percent="${memory_raw##*|}"
+    memory_color=$(pick_color "$memory_percent" "memory")
+    memory_bar=$(make_bar "$(bar_fill "$memory_percent")" "$memory_color")
+    printf -v memory_capacity '%-13s ' "${memory_used} / ${memory_total}"
+    printf -v memory_percent_text '%5s' "${memory_percent}%"
+    memory_value="${TEXT}${memory_capacity}${memory_color}${memory_percent_text}${RESET} ${memory_bar}${RESET}"
+else
+    memory_value="${TEXT}-${FG_RESET}"
+fi
 
-disk_percent=$(df -P / | awk 'NR == 2 {gsub(/%/, "", $5); print $5}')
-disk_usage=$(df -Ph / | awk 'NR == 2 {printf "%s / %s", $3, $2}')
-disk_color=$(pick_color "$disk_percent" "disk")
+disk_percent=$(df -P / 2>/dev/null | awk 'NR == 2 {gsub(/%/, "", $5); print $5}')
+if [[ "$disk_percent" =~ ^[0-9]+$ ]]; then
+    disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s / %s", $3, $2}')
+    disk_color=$(pick_color "$disk_percent" "disk")
+    disk_bar=$(make_bar "$(bar_fill "$disk_percent")" "$disk_color")
+    printf -v disk_capacity '%-13s ' "$disk_usage"
+    printf -v disk_percent_text '%5s' "${disk_percent}%"
+    disk_value="${TEXT}${disk_capacity}${disk_color}${disk_percent_text}${RESET} ${disk_bar}${RESET}"
+else
+    disk_value="${TEXT}-${FG_RESET}"
+fi
 
-printf "\n${BLUE_BG} 已连接 %s 服务器 ${RESET}\n" "$hostname_value"
-printf "${ITALIC_DIM} 今天想要做些什么？${RESET}\n\n"
-
-printf "  ${LABEL}内核${RESET}      ${VALUE}%s${RESET}\n" "$kernel"
-printf "  ${LABEL}运行时间${RESET}  ${VALUE}%s${RESET}\n" "$uptime_value"
-printf "  ${LABEL}CPU负载${RESET}   ${VALUE}%s${RESET}\n" "$load_average"
-printf "  ${LABEL}内存${RESET}      ${VALUE}%s / %s  (${memory_color}%s%%${VALUE})${RESET}\n" \
-    "$memory_used" "$memory_total" "$memory_percent"
-printf "  ${LABEL}磁盘${RESET}      ${VALUE}%s  (${disk_color}%s%%${VALUE})${RESET}\n" \
-    "$disk_usage" "$disk_percent"
+printf '\n'
+printf '%s\n' "${RULE}│${RESET} ${BOLD}${TEXT}欢迎登录 ${HOST}${hostname_value}${RESET}"
+printf '%s\n' "${RULE}│${RESET} ${DIM}今天想做点什么？${RESET}"
+printf '%s\n' "${SECTION}$(printf '─%.0s' {1..38})${RESET}"
+printf '%s\n' " ${LABEL}系统${FG_RESET}  ${SYSTEM}${system_value} ${DOT}●${FG_RESET}"
+printf '%s\n' " ${LABEL}运行${FG_RESET}  ${UPTIME}${uptime_value}${FG_RESET}"
+printf '%s\n' " ${LABEL}CPU${FG_RESET}   ${CPU}${cpu_model}${TEXT}${cpu_count_text}${FG_RESET}"
+printf '%s\n' " ${LABEL}负载${FG_RESET}  ${LOAD}${load_average}${FG_RESET}"
+printf '%s\n' " ${LABEL}内存${FG_RESET}  ${memory_value}"
+printf '%s\n' " ${LABEL}根盘${FG_RESET}  ${disk_value}"
+printf '%s\n' " ${LABEL}内核${FG_RESET}  ${TEXT}${kernel}${ARCH}（${architecture}）${FG_RESET}"
 SCRIPT
 }
 

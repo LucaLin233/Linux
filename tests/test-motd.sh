@@ -248,7 +248,51 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq cf2a4f8dfe2fe26bff5509cdaee56d9e0816fafd0594251b02e892201af5c4d5 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 47ebdac4dcbc001868e79aa550426c8bb32d273b09ad188f2fd6ad73c2ef712a "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+payload_output=$(bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
+payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
+assert_eq "│ 欢迎登录 $(hostname)" "$(printf '%s\n' "$payload_lines" | sed -n '1p')" "payload welcome line";
+assert_eq '│ 今天想做点什么？' "$(printf '%s\n' "$payload_lines" | sed -n '2p')" "payload prompt line";
+assert_eq "$(printf '─%.0s' {1..38})" "$(printf '%s\n' "$payload_lines" | sed -n '3p')" "payload hero divider";
+assert_eq '系统,运行,CPU,负载,内存,根盘,内核' "$(printf '%s\n' "$payload_lines" | sed -n '4,10p' | awk '{printf "%s%s", sep, $1; sep=","}')" "payload info order";
+assert_eq 10 "$(printf '%s\n' "$payload_lines" | wc -l)" "payload panel line count";
+! bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
+raw_title=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
+[[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
+[[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
+pass "payload uses no background fill";
+bar_cells(){ local cells; cells=$(printf '%s' "$1" | sed 's/[^━─]//g' | LC_ALL=C wc -c); printf '%s' $((cells / 3)); }
+mem_line=$(printf '%s\n' "$payload_lines" | sed -n '8p');
+disk_line=$(printf '%s\n' "$payload_lines" | sed -n '9p');
+assert_eq 6 "$(bar_cells "$mem_line")" "memory bar has 6 cells";
+assert_eq 6 "$(bar_cells "$disk_line")" "disk bar has 6 cells";
+[[ "$mem_line" == *%*' '* ]] || fail "memory bar follows percent";
+[[ "$disk_line" == *%*' '* ]] || fail "disk bar follows percent";
+for plain_line in 4 5 6 7 10; do
+    assert_eq 0 "$(bar_cells "$(printf '%s\n' "$payload_lines" | sed -n "${plain_line}p")")" "no bar on line $plain_line";
+done
+printf '%s\n' "$payload_lines" | sed -n '4p' | grep -q '●' || fail "system line dot";
+assert_eq " 内核  $(uname -r)（$(uname -m)）" "$(printf '%s\n' "$payload_lines" | sed -n '10p')" "payload kernel arch";
+pass "payload bars limited to memory and root disk";
+mkdir "$TEST_DIR/bin-vm" "$TEST_DIR/bin-physical"
+cat >"$TEST_DIR/bin-vm/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  8' 'Thread(s) per core:  1' 'Core(s) per socket:  8' 'Socket(s):  1' 'Hypervisor vendor:  KVM'
+LSCPU
+cat >"$TEST_DIR/bin-physical/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  32' 'Thread(s) per core:  2' 'Core(s) per socket:  8' 'Socket(s):  2'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-vm/lscpu" "$TEST_DIR/bin-physical/lscpu";
+cpu_line(){ PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
+assert_eq ' CPU   Example EPYC（8 vCPU）' "$(cpu_line "$TEST_DIR/bin-vm")" "payload vm cpu label";
+assert_eq ' CPU   Example EPYC（16 核 32 线程）' "$(cpu_line "$TEST_DIR/bin-physical")" "payload physical cpu label";
+cpu_raw=$(PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
+[[ "$cpu_raw" == *$'\033[38;2;255;184;108mExample EPYC'* ]] || fail "cpu model highlight color";
+[[ "$cpu_raw" == *$'\033[38;2;248;248;242m（8 vCPU）'* ]] || fail "cpu count normal color";
+kernel_raw=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
+[[ "$kernel_raw" == *$'\033[38;2;214;172;255m（'* ]] || fail "architecture color";
+pass "payload cpu and architecture colors"
 (
  r="$TEST_DIR/source";
 mkdir -m700 "$r" "$r/lock";
