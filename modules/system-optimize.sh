@@ -1856,7 +1856,6 @@ setup_journald_limits() {
 SystemMaxUse=256M
 SystemKeepFree=512M
 RuntimeMaxUse=64M
-MaxRetentionSec=7day
 EOF
     then
         rm -f -- "$temp_file"
@@ -2209,23 +2208,35 @@ disable_timesyncd() {
     systemctl disable --now systemd-timesyncd >/dev/null 2>&1 || true
 }
 
-setup_chrony() {
-    local sync_status
-    local sources
+# 以 chronyd 自报的 Leap status 判定同步状态；查询失败不冒充未同步。
+report_chrony_sync() {
+    local tracking
+    local leap_status
 
+    if ! tracking=$(LC_ALL=C chronyc tracking 2>&1); then
+        log "无法查询 Chrony 同步状态" "error"
+        return 1
+    fi
+    leap_status=$(awk -F: '/^Leap status/ {sub(/^[[:space:]]+/, "", $2); print $2; exit}' <<< "$tracking")
+    case "$leap_status" in
+        Normal | "Insert second" | "Delete second")
+            echo "时间同步: Chrony（已同步）"
+            ;;
+        "Not synchronised")
+            echo "时间同步: Chrony（运行中，等待同步）"
+            ;;
+        *)
+            log "Chrony 同步状态无法识别：${leap_status:-空}" "error"
+            return 1
+            ;;
+    esac
+}
+
+setup_chrony() {
     if systemctl is-active --quiet chrony; then
         disable_timesyncd
-
-        sync_status=$(chronyc tracking 2>/dev/null |
-            awk -F': ' '/Leap status/ {print $2}')
-
-        if [[ "$sync_status" == "Normal" ]]; then
-            echo "时间同步: Chrony（已同步）"
-        else
-            echo "时间同步: Chrony（运行中，等待同步）"
-        fi
-
-        return 0
+        report_chrony_sync
+        return
     fi
 
     if ! command -v chronyd >/dev/null 2>&1; then
@@ -2248,12 +2259,7 @@ setup_chrony() {
     fi
 
     disable_timesyncd
-    sleep 2
-
-    sources=$(chronyc sources 2>/dev/null |
-        awk '/^[\^\*\+\-]/ {count++} END {print count + 0}')
-
-    echo "时间同步: Chrony（${sources} 个时间源）"
+    report_chrony_sync
 }
 
 # === 主流程 ===

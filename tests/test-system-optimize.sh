@@ -1222,6 +1222,15 @@ rm -f "$THP_DIR/defrag"
 assert_ok "missing defrag node is skipped" setup_thp_policy
 assert_eq "madvise" "$(cat "$THP_DIR/enabled")" "missing defrag still applies the enabled policy"
 
+# ---------------------------------------------------------------- journald policy
+
+reset_sandbox
+assert_ok "journald writes its size limits" setup_journald_limits
+assert_contains "$(cat "$JOURNALD_DROPIN")" "SystemMaxUse=256M" "journald keeps SystemMaxUse"
+assert_contains "$(cat "$JOURNALD_DROPIN")" "SystemKeepFree=512M" "journald keeps SystemKeepFree"
+assert_contains "$(cat "$JOURNALD_DROPIN")" "RuntimeMaxUse=64M" "journald keeps RuntimeMaxUse"
+assert_not_contains "$(cat "$JOURNALD_DROPIN")" "MaxRetentionSec" "journald no longer caps retention by time"
+
 # ---------------------------------------------------------------- journald write failure
 
 reset_sandbox
@@ -1251,6 +1260,35 @@ reset_calls
 )
 assert_eq $'[Journal]\nSystemMaxUse=128M' "$(cat "$JOURNALD_DROPIN")" "journald preserves the existing drop-in"
 assert_no_call "systemctl restart systemd-journald" "journald skips restart after a staging write failure"
+
+# ---------------------------------------------------------------- chrony sync reporting
+
+reset_calls
+chrony_output=$(
+    chronyc() { printf 'Leap status     : Normal\n'; }
+    setup_chrony
+)
+assert_contains "$chrony_output" "已同步" "running chrony reports the synced state"
+
+# 新启动路径：首次 is-active 未运行，enable --now 后第二个 is-active 已运行。
+reset_calls
+active_checks="$TEMP_DIR/chrony-active-checks"
+: > "$active_checks"
+chrony_output=$(
+    systemctl() {
+        record "systemctl $*"
+        if [[ "$*" != "is-active --quiet chrony" ]]; then
+            return 0
+        fi
+        printf 'x\n' >> "$active_checks"
+        [[ "$(wc -l < "$active_checks")" -gt 1 ]]
+    }
+    chronyd() { :; }
+    chronyc() { printf 'Leap status     : Not synchronised\n'; }
+    setup_chrony
+)
+assert_contains "$chrony_output" "等待同步" "freshly started chrony is reported as waiting"
+assert_no_call "sleep" "freshly started chrony no longer waits a fixed delay"
 
 # ---------------------------------------------------------------- PR 2: rollback
 
