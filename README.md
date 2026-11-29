@@ -120,6 +120,11 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/linux_s
 | 7 | `auto-update-setup.sh` | 定时完整升级系统和内核 | 更新后需要重启时会等待 30 秒自动重启 |
 | 8 | `ssh-security.sh` | SSH 端口、Root 登录与认证策略 | 保留当前 `ListenAddress`，完整管理其余主配置；写入前显示 drop-in 冲突并再次确认 |
 
+`system-optimize.sh` 的 Zram 容量默认按 `min(ram, 8192)` 单调封顶，使用 zstd 和
+swap priority 100。纯 Zram 主机在激活前关闭 zswap 并设置 `vm.swappiness=100`、
+`vm.page-cluster=0`；检测到磁盘 swap 时保留宿主原有全局 VM 策略，不写这些 sysctl，
+也不接管 zswap 文件。已有交换页的设备只写入待生效配置，不执行 `swapoff`。
+
 当前只有 `mise-setup` 声明 `zsh-setup` 为强依赖；其他模块可以单独执行。
 SSH 模块要求系统已安装并运行 `openssh-server`；精简镜像请先执行 `sudo apt install -y openssh-server`。
 Docker 模块会按发行版自动选择 Docker 官方 Debian 或 Ubuntu APT 仓库。

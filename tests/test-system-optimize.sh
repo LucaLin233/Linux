@@ -120,6 +120,8 @@ readonly SB_SYSFS_ROOT="$SANDBOX/sys"
 readonly SB_ZSWAP_SERVICE="$SANDBOX/etc/systemd/system/linux-setup-disable-zswap.service"
 readonly SB_ZRAM_SWAP_DROPIN="$SANDBOX/etc/systemd/system/dev-zram0.swap.d/90-linux-setup-zswap.conf"
 readonly SB_SWAP_TARGET_DROPIN="$SANDBOX/etc/systemd/system/swap.target.d/90-linux-setup-zswap.conf"
+readonly SB_FSTAB="$SANDBOX/etc/fstab"
+readonly SB_OS_RELEASE="$SANDBOX/etc/os-release"
 
 base_env=(
     "LINUX_SETUP_TEST_MODE=1"
@@ -129,6 +131,8 @@ base_env=(
     "LINUX_SETUP_THP_CONFIG=$SB_THP_CONFIG"
     "LINUX_SETUP_STATE_DIR=$SB_STATE_DIR"
     "LINUX_SETUP_SYSFS_ROOT=$SB_SYSFS_ROOT"
+    "LINUX_SETUP_FSTAB=$SB_FSTAB"
+    "LINUX_SETUP_OS_RELEASE=$SB_OS_RELEASE"
 )
 
 for entry in "${base_env[@]}"; do
@@ -146,6 +150,8 @@ reset_sandbox() {
         "$SB_SYSFS_ROOT/block/zram0" \
         "$SB_SYSFS_ROOT/kernel/mm/transparent_hugepage"
     : > "$CALLS"
+    : > "$SB_FSTAB"
+    printf 'ID=debian\nVERSION_ID="13"\n' > "$SB_OS_RELEASE"
     printf 'vm.swappiness=60\nvm.page-cluster=0\n' > "$SB_STATE_DIR/zram.previous-runtime"
     printf 'kernel.panic=30\nfs.file-max=1048576\n' > "$SB_STATE_DIR/system-tuning.previous-runtime"
     SYSTEMCTL_FAIL=""
@@ -153,6 +159,7 @@ reset_sandbox() {
     SYSTEMCTL_CAT_STATUS=0
     SYSCTL_STATUS=0
     SYSCTL_VALUE=60
+    SYSCTL_PAGE_CLUSTER=3
     GENERATOR_STATUS=0
     ZRAM_ACTIVE=false
     ZRAM_USED=""
@@ -174,6 +181,7 @@ SYSTEMCTL_HOOK=""
 SYSTEMCTL_CAT_STATUS=0
 SYSCTL_STATUS=0
 SYSCTL_VALUE=60
+SYSCTL_PAGE_CLUSTER=3
 GENERATOR_STATUS=0
 ZRAM_ACTIVE=false
 ZRAM_USED=""
@@ -201,10 +209,15 @@ systemctl() {
         printf '%s\n' "$SYSTEMCTL_SHOW_VALUE"
         return "$SYSTEMCTL_SHOW_STATUS"
     fi
-    # start zram unit 时模拟设备按目标参数重建。
-    if [[ "${1:-}" == "start" && "$*" == *zram* ]]; then
+    # 真实依赖：启动 dev-zram0.swap 会按 Requires/After 拉起 setup unit 并真正 swapon。
+    if [[ "${1:-}" == "stop" && "${2:-}" == "dev-zram0.swap" ]]; then
+        ZRAM_ACTIVE=false
+    fi
+    if [[ "${1:-}" == "start" && "${2:-}" == "dev-zram0.swap" ]]; then
         if [[ "$ZRAM_START_REBUILD" == "true" ]]; then
-            seed_runtime_zram "${ZRAM_START_SIZE_EXPR:-$TARGET_SIZE}"
+            seed_runtime_zram "$TARGET_SIZE"
+            ZRAM_ACTIVE=true
+            printf 'N\n' > "$ZSWAP_ENABLED" 2>/dev/null || true
         fi
         ZRAM_PRIORITY="$ZRAM_START_PRIORITY"
     fi
@@ -214,7 +227,11 @@ systemctl() {
 sysctl() {
     record "sysctl $*"
     if [[ "${1:-}" == "-n" ]]; then
-        printf '%s\n' "$SYSCTL_VALUE"
+        case "${2:-}" in
+            vm.swappiness) printf '%s\n' "$SYSCTL_VALUE" ;;
+            vm.page-cluster) printf '%s\n' "$SYSCTL_PAGE_CLUSTER" ;;
+            *) printf '%s\n' "$SYSCTL_VALUE" ;;
+        esac
     fi
     return "$SYSCTL_STATUS"
 }
@@ -399,10 +416,49 @@ chmod 600 "$ZSWAP_SERVICE_CONFIG"
 assert_fail "wrong service mode breaks zswap_config_matches" zswap_config_matches
 write_zswap_config
 
+# ---------------------------------------------------------------- system tuning
+
+reset_sandbox
+assert_ok "system tuning writes the panic setting" setup_system_tuning
+assert_contains "$(cat "$SYSTEM_TUNING_CONFIG")" "kernel.panic = 30" "system tuning keeps kernel.panic"
+assert_not_contains "$(cat "$SYSTEM_TUNING_CONFIG")" "fs.file-max" "system tuning no longer rewrites fs.file-max"
+assert_eq "kernel.panic=60" "$(cat "$STATE_DIR/system-tuning.previous-runtime")" \
+    "system tuning snapshot records the live panic value"
+assert_no_call "sysctl -w fs.file-max" "system tuning never writes fs.file-max at runtime"
+
+reset_sandbox
+printf 'kernel.panic = 10\n' > "$SYSTEM_TUNING_CONFIG"
+printf 'kernel.panic=10\n' > "$STATE_DIR/system-tuning.previous-runtime"
+(
+    install() {
+        record "install $*"
+        [[ "$*" == *"$SYSTEM_TUNING_CONFIG" ]] && return 1
+        command install "$@"
+    }
+    assert_fail "system tuning reports a failed config write" setup_system_tuning
+)
+assert_eq "kernel.panic = 10" "$(cat "$SYSTEM_TUNING_CONFIG")" "failed tuning write leaves the old file"
+assert_no_call "sysctl -p $SYSTEM_TUNING_CONFIG" "failed tuning write never applies the new file"
+
+reset_sandbox
+printf 'kernel.panic = 10\n' > "$SYSTEM_TUNING_CONFIG"
+cp -a "$SYSTEM_TUNING_CONFIG" "$SYSTEM_TUNING_CONFIG.previous-backup"
+printf 'kernel.panic=10\n' > "$STATE_DIR/system-tuning.previous-runtime"
+(
+    sysctl() {
+        record "sysctl $*"
+        [[ "$*" == "-p $SYSTEM_TUNING_CONFIG" ]] && return 1
+        return 0
+    }
+    assert_fail "system tuning reports a failed apply" setup_system_tuning
+)
+assert_eq "kernel.panic = 10" "$(cat "$SYSTEM_TUNING_CONFIG")" "failed apply restores the previous file"
+
 # ---------------------------------------------------------------- sysctl rendering
 
 reset_sandbox
-assert_ok "write zram config" write_zram_config "ram" 60
+assert_ok "write zram generator config" write_zram_generator_config "ram"
+assert_ok "write zram sysctl config" write_zram_sysctl_config 60
 if grep -Fq 'kernel.zswap.enabled' "$SYSCTL_CONFIG"; then
     fail "sysctl config must not contain kernel.zswap.enabled"
 fi
@@ -517,8 +573,7 @@ unset status
 
 # ---------------------------------------------------------------- setup_zram flow
 
-MEM_MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-TARGET_CONFIG=$(get_optimal_zram_config "$MEM_MB")
+TARGET_CONFIG=$(get_optimal_zram_config)
 TARGET_SIZE="${TARGET_CONFIG%,*}"
 TARGET_SWAPPINESS="${TARGET_CONFIG##*,}"
 
@@ -590,7 +645,7 @@ assert_ok "zram with used pages is deferred" setup_zram >/dev/null 2>&1
 pass "used pages leave a pending reconfigure marker"
 assert_no_call "systemctl stop" "used pages never stop the device"
 assert_no_call "swapoff" "used pages never call swapoff"
-assert_no_call "systemctl start" "used pages never restart the device"
+assert_no_call "systemctl start dev-zram0.swap" "used pages never restart the device"
 
 reset_sandbox
 seed_active_device "ram * 7"
@@ -624,28 +679,86 @@ assert_not_contains "$second_run_output" "配置已生效" "pending rerun must n
 [[ -f "$STATE_DIR/zram-reconfigure.pending" ]] || fail "pending rerun must keep the pending marker"
 pass "pending rerun keeps the pending marker"
 assert_no_call "systemctl stop" "pending rerun never stops the device"
-assert_no_call "systemctl start" "pending rerun never starts the device"
+assert_no_call "systemctl start dev-zram0.swap" "pending rerun never starts the device"
 
 reset_sandbox
 seed_active_device "ram * 7"
 ZRAM_USED=0
-SYSTEMCTL_FAIL="stop systemd-zram-setup"
-assert_fail "stop failure aborts the rebuild" setup_zram >/dev/null 2>&1
-assert_no_call "systemctl start" "stop failure never reaches start"
+SYSTEMCTL_FAIL="stop dev-zram0.swap"
+assert_fail "swap stop failure aborts the rebuild" setup_zram >/dev/null 2>&1
+assert_no_call "systemctl start" "swap stop failure never reaches start"
 
 reset_sandbox
-seed_active_device "$TARGET_SIZE"
+seed_active_device "$TARGET_SIZE" 99
+printf 'Y\n' > "$ZSWAP_ENABLED"
+cp -a "$ZRAM_CONFIG" "$ZRAM_CONFIG.previous-backup"
+cp -a "$SYSCTL_CONFIG" "$SYSCTL_CONFIG.previous-backup"
 ZRAM_USED=0
 SYSTEMCTL_FAIL="restart linux-setup-disable-zswap"
-assert_fail "zswap failure degrades but keeps going" setup_zram >/dev/null 2>&1
-assert_call "install_zram_generator" "zswap failure does not skip the generator check"
-assert_eq "$TARGET_SWAPPINESS" "$(get_zram_sysctl_value vm.swappiness)" "zswap failure still writes sysctl"
+assert_fail "zswap failure aborts this round" setup_zram >/dev/null 2>&1
+assert_call "install_zram_generator" "generator was checked before zswap remediation"
+assert_eq "99" "$(get_zram_sysctl_value vm.swappiness)" "failed round restores the previous sysctl text"
+assert_eq "Y" "$(cat "$ZSWAP_ENABLED")" "failed round restores the zswap runtime value"
+assert_no_call "swapoff" "failed zswap round never calls swapoff"
 
 reset_sandbox
 seed_active_device "$TARGET_SIZE"
 ZRAM_USED=0
 GENERATOR_STATUS=1
+before=$(cat "$ZRAM_CONFIG")
 assert_fail "missing zram generator fails the module step" setup_zram >/dev/null 2>&1
+assert_eq "$before" "$(cat "$ZRAM_CONFIG")" "generator failure leaves the zram config untouched"
+assert_no_call "restart linux-setup-disable-zswap" "generator failure never touches zswap"
+
+# 回滚必须按本轮已停的标记重启旧设备，但不能 swapoff。
+reset_sandbox
+seed_active_device "ram * 7"
+ZRAM_USED=0
+SYSTEMCTL_FAIL="start dev-zram0.swap"
+assert_fail "failed restart rolls back and reports failure" setup_zram >/dev/null 2>&1
+assert_call "systemctl stop dev-zram0.swap" "rollback path had stopped the old swap unit"
+assert_no_call "swapoff" "rollback never calls swapoff"
+
+# ---------------------------------------------------------------- real service chain
+
+reset_sandbox
+assert_ok "start_zram activates the generated swap unit" start_zram >/dev/null 2>&1
+assert_call "systemctl start dev-zram0.swap" "start_zram starts the generated swap unit"
+assert_no_call "systemctl start systemd-zram-setup@zram0.service"     "start_zram does not rely on the setup unit alone"
+
+reset_sandbox
+ZRAM_START_REBUILD=false
+assert_fail "start_zram reports failure when the swap unit does not activate" start_zram >/dev/null 2>&1
+
+# ---------------------------------------------------------------- mixed disk swap
+
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+printf 'vm.swappiness=60\nvm.page-cluster=3\n' > "$SYSCTL_CONFIG"
+cp -a "$SYSCTL_CONFIG" "$TEMP_DIR/sysctl-before"
+printf 'N\n' > "$ZSWAP_ENABLED"
+ZRAM_USED=0
+mixed_output=$(setup_zram 2>&1) || fail "mixed swap setup should succeed: $mixed_output"
+assert_eq "$(cat "$TEMP_DIR/sysctl-before")" "$(cat "$SYSCTL_CONFIG")" \
+    "mixed swap leaves the VM sysctl file untouched"
+assert_contains "$mixed_output" "不写 VM sysctl" "mixed swap reports that VM policy is left to the host"
+assert_contains "$mixed_output" "沿用宿主 swap 策略" "mixed swap reports the inherited policy"
+assert_no_call "sysctl -p $SYSCTL_CONFIG" "mixed swap never applies the module VM sysctl"
+assert_eq "$TARGET_SIZE" "$(get_zram_config_value zram-size)" "mixed swap still manages the zram generator config"
+
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+write_zswap_config
+cp -a "$ZSWAP_SERVICE_CONFIG" "$TEMP_DIR/zswap-service-before"
+printf 'vm.swappiness=100\nvm.page-cluster=0\n' > "$SYSCTL_CONFIG"
+ZRAM_USED=0
+mixed_output=$(setup_zram 2>&1) || fail "mixed swap with legacy files should succeed: $mixed_output"
+assert_eq "$(cat "$TEMP_DIR/zswap-service-before")" "$(cat "$ZSWAP_SERVICE_CONFIG")" \
+    "mixed swap leaves the legacy zswap unit untouched"
+assert_contains "$mixed_output" "旧版 zswap 纠偏文件" "mixed swap reports inherited zswap management"
+assert_contains "$mixed_output" "不修改" "mixed swap does not claim to have restored the old policy"
 
 # ---------------------------------------------------------------- status display
 
@@ -838,23 +951,16 @@ fi
 
 # ---------------------------------------------------------------- PR 2: zram sizing table
 
-assert_eq "ram * 2,100" "$(get_optimal_zram_config 512)" "512 MiB keeps 2x sizing"
-assert_eq "ram * 1.5,100" "$(get_optimal_zram_config 513)" "513 MiB moves to 1.5x sizing"
-assert_eq "ram * 1.5,100" "$(get_optimal_zram_config 1024)" "1024 MiB stays at 1.5x sizing"
-assert_eq "ram,100" "$(get_optimal_zram_config 1025)" "1025 MiB moves to 1x sizing"
-assert_eq "ram,100" "$(get_optimal_zram_config 4096)" "4096 MiB stays at 1x sizing"
-assert_eq "min(ram / 2, 8192),100" "$(get_optimal_zram_config 4097)" "4097 MiB caps at half of RAM"
-assert_eq "min(ram / 2, 8192),100" "$(get_optimal_zram_config 16384)" "16384 MiB caps at half of RAM"
-assert_eq "min(ram / 2, 8192),100" "$(get_optimal_zram_config 32768)" "32768 MiB keeps the 8 GiB ceiling"
-
-comma_config=$(get_optimal_zram_config 8192)
-assert_eq "min(ram / 2, 8192)" "${comma_config%,*}" "size expression is cut at the last comma"
-assert_eq "100" "${comma_config##*,}" "swappiness is cut after the last comma"
+# 所有内存档位统一 min(ram, 8192)：单调、封顶，且不再按档位换表达式。
+assert_eq "min(ram, 8192),100" "$(get_optimal_zram_config)" "default sizing is monotonic and capped at 8192"
+assert_eq "min(ram, 8192)" "${TARGET_CONFIG%,*}" "size expression is cut at the last comma"
+assert_eq "100" "${TARGET_CONFIG##*,}" "swappiness is cut after the last comma"
 
 # ---------------------------------------------------------------- PR 2: rendered policy
 
 reset_sandbox
-assert_ok "write zram config with swap policy" write_zram_config "ram" 100
+assert_ok "write zram generator config with swap policy" write_zram_generator_config "ram"
+assert_ok "write zram sysctl config with swap policy" write_zram_sysctl_config 100
 assert_eq "100" "$(get_zram_config_value swap-priority)" "generator config renders swap-priority=100"
 assert_eq "zstd" "$(get_zram_config_value compression-algorithm)" "generator config keeps zstd"
 assert_eq "100" "$(get_zram_sysctl_value vm.swappiness)" "sysctl renders swappiness=100"
@@ -865,30 +971,24 @@ assert_not_contains "$(cat "$ZRAM_CONFIG")" "writeback" "generator config adds n
 
 # ---------------------------------------------------------------- PR 2: priority matching
 
-saved_optimal_fn=$(declare -f get_optimal_zram_config)
-get_optimal_zram_config() { printf 'min(ram / 2, 8192),100\n'; }
-# The start stub rebuilds to TARGET_SIZE, which follows this host's RAM; pin it
-# to the overridden target so the cases do not depend on runner memory.
-ZRAM_START_SIZE_EXPR="min(ram / 2, 8192)"
-
 reset_sandbox
-seed_device "min(ram / 2, 8192)"
+seed_device "min(ram, 8192)"
 seed_sysctl 100
-seed_runtime_zram "min(ram / 2, 8192)"
+seed_runtime_zram "min(ram, 8192)"
 write_zswap_config
 printf 'N\n' > "$ZSWAP_ENABLED"
 ZRAM_ACTIVE=true
 ZRAM_USED=0
 ZRAM_PRIORITY=100
 assert_ok "comma expression is parsed and the size text is preserved" setup_zram >/dev/null 2>&1
-assert_eq "min(ram / 2, 8192)" "$(get_zram_config_value zram-size)" "size expression keeps its comma"
+assert_eq "min(ram, 8192)" "$(get_zram_config_value zram-size)" "size expression keeps its comma"
 assert_eq "100" "$(get_zram_sysctl_value vm.swappiness)" "parsed swappiness is 100"
 assert_no_call "systemctl stop" "missing priority text with running 100 does not rebuild"
 
 reset_sandbox
-seed_device "min(ram / 2, 8192)"
+seed_device "min(ram, 8192)"
 seed_sysctl 100
-seed_runtime_zram "min(ram / 2, 8192)"
+seed_runtime_zram "min(ram, 8192)"
 write_zswap_config
 printf 'N\n' > "$ZSWAP_ENABLED"
 ZRAM_ACTIVE=true
@@ -899,9 +999,9 @@ assert_call "systemctl stop" "running priority other than 100 triggers a rebuild
 assert_eq "100" "$(get_zram_config_value swap-priority)" "rebuild writes priority 100"
 
 reset_sandbox
-seed_device "min(ram / 2, 8192)"
+seed_device "min(ram, 8192)"
 seed_sysctl 100
-seed_runtime_zram "min(ram / 2, 8192)"
+seed_runtime_zram "min(ram, 8192)"
 write_zswap_config
 printf 'N\n' > "$ZSWAP_ENABLED"
 ZRAM_ACTIVE=true
@@ -911,9 +1011,6 @@ assert_ok "priority drift with used pages is deferred" setup_zram >/dev/null 2>&
 assert_no_call "systemctl stop" "used pages still block the priority rebuild"
 [[ -f "$STATE_DIR/zram-reconfigure.pending" ]] || fail "deferred priority rebuild must leave a pending marker"
 pass "deferred priority rebuild leaves a pending marker"
-
-eval "$saved_optimal_fn"
-unset ZRAM_START_SIZE_EXPR
 
 # ---------------------------------------------------------------- PR 2: THP defrag
 
@@ -1015,7 +1112,8 @@ assert_no_call "systemctl restart systemd-journald" "journald skips restart afte
 # ---------------------------------------------------------------- PR 2: rollback
 
 reset_sandbox
-write_zram_config "min(ram / 2, 8192)" 100
+write_zram_generator_config "min(ram, 8192)"
+write_zram_sysctl_config 100
 printf '# old zram config\n[zram0]\nzram-size = ram\ncompression-algorithm = lz4\n' > "$ZRAM_CONFIG.previous-backup"
 printf 'vm.swappiness=60\nvm.page-cluster=3\n' > "$STATE_DIR/zram.previous-runtime"
 for target in "$SYSCTL_CONFIG" "$SYSTEM_TUNING_CONFIG" "$JOURNALD_DROPIN" "$THP_CONFIG" \
