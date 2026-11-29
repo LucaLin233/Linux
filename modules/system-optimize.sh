@@ -532,17 +532,185 @@ non_zram_swap_present() {
         return 0
     done < <(swapon --noheadings --show=NAME 2>/dev/null || true)
 
-    if [[ -r "$FSTAB" ]]; then
-        if awk '
-            /^[[:space:]]*(#|$)/ { next }
-            NF >= 3 && $3 == "swap" && $1 !~ /^\/dev\/zram/ { found = 1 }
-            END { exit !found }
-        ' "$FSTAB"; then
-            return 0
-        fi
+    if fstab_auto_disk_swap_present; then
+        return 0
     fi
 
     return 1
+}
+
+# 只有 fstab 中仍带 auto 的磁盘 swap 才算“开机启用”；noauto 行重启后不会激活。
+fstab_auto_disk_swap_present() {
+    [[ -r "$FSTAB" ]] || return 1
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ {
+            noauto = 0
+            count = split($4, options, ",")
+            for (i = 1; i <= count; i++) {
+                if (options[i] == "noauto") noauto = 1
+            }
+            if (!noauto) found = 1
+        }
+        END { exit !found }
+    ' "$FSTAB"
+}
+
+# 只判断能否真正打开控制终端；节点可读写不代表当前进程有 tty。
+zram_interactive() {
+    ( : <>/dev/tty ) 2>/dev/null
+}
+
+confirm_switch_to_pure_zram() {
+    local choice
+
+    printf '检测到磁盘 swap 与 Zram 共存。是否切换为纯 Zram（重启后生效，默认保留）？[y/N]: ' >/dev/tty
+    read -r choice </dev/tty || return 1
+    [[ "$choice" =~ ^[Yy]$ ]]
+}
+
+# 只删除本模块带标记的旧策略文件；宿主自己的 sysctl/drop-in 不动。
+zram_legacy_policy_present() {
+    local target
+
+    if [[ -f "$SYSCTL_CONFIG" ]] &&
+        grep -Fq 'Zram 相关内核参数：由 system-optimize.sh 自动生成' "$SYSCTL_CONFIG"; then
+        return 0
+    fi
+    for target in "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        if [[ -f "$target" ]] &&
+            grep -Fq '由 system-optimize.sh 自动生成' "$target"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+confirm_retract_legacy_policy() {
+    local choice
+
+    printf '检测到本模块旧的 Zram 全局策略设置。是否撤回并交还宿主（默认保留）？[y/N]: ' >/dev/tty
+    read -r choice </dev/tty || return 1
+    [[ "$choice" =~ ^[Yy]$ ]]
+}
+
+# 只删本模块标记文件；部分删除时列出残留，不声称设置仍原样保留。
+retract_legacy_zram_policy() {
+    local target
+    local residual=""
+
+    if [[ -f "$SYSCTL_CONFIG" ]] &&
+        grep -Fq 'Zram 相关内核参数：由 system-optimize.sh 自动生成' "$SYSCTL_CONFIG"; then
+        rm -f "$SYSCTL_CONFIG" || residual="$residual $SYSCTL_CONFIG"
+    fi
+    if [[ -f "$ZSWAP_SERVICE_CONFIG" ]] &&
+        grep -Fq '由 system-optimize.sh 自动生成' "$ZSWAP_SERVICE_CONFIG"; then
+        # 停止 RemainAfterExit 纠偏 unit 不会改写 zswap 运行值。
+        systemctl stop linux-setup-disable-zswap.service >/dev/null 2>&1 || true
+    fi
+    for target in "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        if [[ -f "$target" ]] &&
+            grep -Fq '由 system-optimize.sh 自动生成' "$target"; then
+            rm -f "$target" || residual="$residual $target"
+        fi
+    done
+    if [[ -n "$residual" ]]; then
+        log "旧 Zram 策略只删除了部分文件，仍残留：$residual" "error"
+        return 1
+    fi
+    if ! systemctl daemon-reload; then
+        log "旧策略文件已删除，但 daemon-reload 失败" "error"
+        return 1
+    fi
+    log "已撤回本模块旧的 Zram 全局策略；运行中的 zswap/VM 值本轮未改，重启后按宿主策略" "info"
+}
+
+# 持久化纯 Zram 开机配置，但不改变当前运行值。
+prepare_pure_zram_boot_config() {
+    local swappiness="$1"
+
+    if ! write_zram_sysctl_config "$swappiness"; then
+        log "纯 Zram sysctl 配置写入失败" "error"
+        return 1
+    fi
+    if ! write_zswap_config; then
+        log "关闭 zswap 的开机配置写入失败" "error"
+        return 1
+    fi
+    if ! systemctl daemon-reload; then
+        log "纯 Zram 开机配置写入后 daemon-reload 失败" "error"
+        return 1
+    fi
+}
+
+# 无本轮前态的目标跳过；任一目标恢复失败返回 1。
+rollback_pure_zram_boot_config() {
+    local target
+    local status=0
+
+    for target in "$SYSCTL_CONFIG" "$ZSWAP_SERVICE_CONFIG" "$ZRAM_SWAP_DROPIN" "$SWAP_TARGET_DROPIN"; do
+        restore_managed_file "$target" previous || status=$?
+        (( status == 0 || status == 2 )) || return 1
+        status=0
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
+migrate_fstab_swap_to_noauto() {
+    local backup
+    local target_dir
+    local temp_path
+
+    # 每次迁移独占一份精确备份，仅用于人工恢复，不自动覆盖可能已再改动的 fstab。
+    backup=$(mktemp "$STATE_DIR/fstab.before-zram-migration.XXXXXX") || return 1
+    if ! cp -a "$FSTAB" "$backup"; then
+        rm -f "$backup"
+        log "无法备份 fstab，未做任何迁移" "error"
+        return 1
+    fi
+    target_dir=$(dirname "$FSTAB")
+    temp_path=$(mktemp "$target_dir/.fstab.zram.XXXXXX") || return 1
+    if ! awk '
+        /^[[:space:]]*(#|$)/ { print; next }
+        NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ {
+            noauto = 0
+            count = split($4, options, ",")
+            for (i = 1; i <= count; i++) {
+                if (options[i] == "noauto") noauto = 1
+            }
+            if (!noauto) {
+                updated = ""
+                for (i = 1; i <= count; i++) {
+                    if (options[i] == "auto") continue
+                    updated = updated (updated == "" ? "" : ",") options[i]
+                }
+                $4 = updated == "" ? "noauto" : updated ",noauto"
+                print
+                next
+            }
+        }
+        { print $0 }
+    ' "$FSTAB" > "$temp_path"; then
+        rm -f "$temp_path"
+        log "生成新的 fstab 失败，原文件未改动" "error"
+        return 1
+    fi
+    if ! chmod --reference="$FSTAB" "$temp_path" ||
+        ! chown --reference="$FSTAB" "$temp_path"; then
+        rm -f "$temp_path"
+        log "无法保持 fstab 的 owner/mode，未做任何迁移" "error"
+        return 1
+    fi
+    if ! mv -f "$temp_path" "$FSTAB"; then
+        rm -f "$temp_path"
+        log "替换 fstab 失败，原文件保持不变" "error"
+        return 1
+    fi
+    log "已将 /etc/fstab 中开机启用的磁盘 swap 置为 noauto；当前运行中的磁盘 swap 仍在使用，重启后才生效" "info"
+    log "systemd 原生 .swap 优先于 fstab，其他启动管理者也可能另行激活；本模块不处理这些来源" "warn"
+    log "fstab 备份：$backup；恢复：cp -a '$backup' '$FSTAB'" "info"
+    return 0
 }
 
 # === Zswap 控制 ===
@@ -1291,13 +1459,6 @@ setup_zram_apply() {
 
     if [[ "$swap_policy" == "mixed" ]]; then
         echo "检测到非 Zram 交换设备：保留宿主现有全局 swap 策略，本模块不写 VM sysctl、不管理 zswap"
-        if [[ -f "$SYSCTL_CONFIG" ]] &&
-            grep -Fq 'Zram 相关内核参数：由 system-optimize.sh 自动生成' "$SYSCTL_CONFIG"; then
-            log "旧版生成的 $SYSCTL_CONFIG 仍会决定开机 VM 策略；本模块不修改，也不声称已恢复原策略" "warn"
-        fi
-        if [[ -e "$ZSWAP_SERVICE_CONFIG" || -e "$ZRAM_SWAP_DROPIN" ]]; then
-            log "旧版 zswap 纠偏文件仍会参与开机流程；本模块不修改，请人工确认是否移除" "warn"
-        fi
     fi
 
     # 依赖先于受管配置：模块或生成器不可用时直接返回，不改配置与运行值。
@@ -1467,6 +1628,8 @@ setup_zram_apply() {
 setup_zram() {
     local status=0
     local swap_policy="pure"
+    local migrate_to_pure=false
+    local retract_legacy=false
 
     ZSWAP_TOUCHED_ROUND=0
     SYSCTL_TOUCHED_ROUND=0
@@ -1475,9 +1638,57 @@ setup_zram() {
     ZRAM_STOPPED_ROUND=0
     if non_zram_swap_present; then
         swap_policy="mixed"
+        show_swap_status
+        awk '
+            /^[[:space:]]*(#|$)/ { next }
+            NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ { print "  fstab swap: " $1 " " $4 }
+        ' "$FSTAB" 2>/dev/null || true
+        if ! zram_interactive; then
+            if zram_legacy_policy_present; then
+                log "无人值守：保留磁盘 swap 与宿主 swap 策略，不迁移；旧版 zswap 纠偏文件/VM sysctl 继承原状态，不修改" "warn"
+            else
+                log "无人值守：保留磁盘 swap 与宿主 swap 策略，不迁移" "warn"
+            fi
+        elif fstab_auto_disk_swap_present && confirm_switch_to_pure_zram; then
+            migrate_to_pure=true
+        elif zram_legacy_policy_present && confirm_retract_legacy_policy; then
+            retract_legacy=true
+        elif ! fstab_auto_disk_swap_present; then
+            log "fstab 没有可迁移的自动启用条目；当前仍有磁盘 swap（可能由 native .swap、卷或云管理器管理）；保持混合，不改这些来源" "warn"
+        fi
     fi
 
     setup_zram_apply "$swap_policy" || status=$?
+    if (( status == 0 )) && [[ "$migrate_to_pure" == "true" ]]; then
+        local boot_config
+        boot_config=$(get_optimal_zram_config)
+        if ! prepare_pure_zram_boot_config "${boot_config##*,}"; then
+            if rollback_pure_zram_boot_config; then
+                log "已恢复本轮开始前的受管开机配置" "warn"
+            else
+                log "本轮准备的纯 Zram 开机配置回滚不完整，请检查受管文件与备份" "error"
+            fi
+            return 1
+        fi
+        if ! migrate_fstab_swap_to_noauto; then
+            log "fstab 未完成迁移" "error"
+            if rollback_pure_zram_boot_config; then
+                log "已恢复本轮开始前的受管开机配置" "warn"
+            else
+                log "本轮准备的纯 Zram 开机配置回滚不完整，请检查受管文件与备份" "error"
+            fi
+            return 1
+        fi
+        echo "已准备纯 Zram 开机配置；当前磁盘 swap 与 VM 运行值未改动，重启后生效"
+        return 0
+    fi
+    if [[ "$retract_legacy" == "true" ]]; then
+        if (( status != 0 )); then
+            log "Zram 配置未成功，跳过撤回旧 Zram 策略" "warn"
+        else
+            retract_legacy_zram_policy || return 1
+        fi
+    fi
     (( status == 0 )) && return 0
     if (( status == 3 )); then
         log "无法确认 Zram 已用交换页；保留待生效配置并等待安全重启" "warn"

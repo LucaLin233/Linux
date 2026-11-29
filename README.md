@@ -122,8 +122,22 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/linux_s
 
 `system-optimize.sh` 的 Zram 容量默认按 `min(ram, 8192)` 单调封顶，使用 zstd 和
 swap priority 100。纯 Zram 主机在激活前关闭 zswap 并设置 `vm.swappiness=100`、
-`vm.page-cluster=0`；检测到磁盘 swap 时保留宿主原有全局 VM 策略，不写这些 sysctl，
-也不接管 zswap 文件。已有交换页的设备只写入待生效配置，不执行 `swapoff`。
+`vm.page-cluster=0`。已有交换页的设备只写入待生效配置，不执行 `swapoff`。
+
+检测到磁盘 swap 时视为混合模式，默认保留宿主原有全局 VM 策略，不写这些 sysctl，也不接管
+zswap 文件；运行时仍有磁盘 swap 就仍算混合，即使 fstab 已改为 `noauto`。有控制终端时会显示
+磁盘 swap 与 zswap 状态并询问是否切换为纯 Zram，默认保留；无人值守只报告，不迁移。确认后先
+成功配置 Zram，再写入下次开机的纯 Zram sysctl 与关闭 zswap 的配置，并把 `/etc/fstab` 中开机
+启用的磁盘 swap 行改为 `noauto`（保留设备与其它项），同时留下一份精确备份和恢复命令。当前
+运行的磁盘 swap 不会 `swapoff`，重启后才成为纯 Zram。该迁移只处理 fstab 来源：systemd 原生
+`.swap` unit 优先于 fstab，其他启动管理者也可能另行激活，这些来源不会被改动或算作已迁移。
+
+保留混合时，如果发现本模块旧版生成的 `99-zram.conf`、关闭 zswap 的服务与两个 drop-in，会再
+询问是否撤回并交还宿主；只删除带本模块标记的文件，宿主自定义配置保留。撤回与迁移都只改持久
+配置，本轮不切换运行中的 zswap/VM 值。
+
+fstab 迁移不在 `restore` 的自动回滚范围内，避免普通运行覆盖后续手工修改；需要撤销时按迁移时
+打印的 `fstab.before-zram-migration.*` 备份路径执行 `cp -a <备份> /etc/fstab`。
 
 当前只有 `mise-setup` 声明 `zsh-setup` 为强依赖；其他模块可以单独执行。
 SSH 模块要求系统已安装并运行 `openssh-server`；精简镜像请先执行 `sudo apt install -y openssh-server`。

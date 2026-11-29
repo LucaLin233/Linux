@@ -739,7 +739,10 @@ printf 'vm.swappiness=60\nvm.page-cluster=3\n' > "$SYSCTL_CONFIG"
 cp -a "$SYSCTL_CONFIG" "$TEMP_DIR/sysctl-before"
 printf 'N\n' > "$ZSWAP_ENABLED"
 ZRAM_USED=0
-mixed_output=$(setup_zram 2>&1) || fail "mixed swap setup should succeed: $mixed_output"
+mixed_output=$(
+    zram_interactive() { return 1; }
+    setup_zram 2>&1
+) || fail "mixed swap setup should succeed: $mixed_output"
 assert_eq "$(cat "$TEMP_DIR/sysctl-before")" "$(cat "$SYSCTL_CONFIG")" \
     "mixed swap leaves the VM sysctl file untouched"
 assert_contains "$mixed_output" "不写 VM sysctl" "mixed swap reports that VM policy is left to the host"
@@ -754,11 +757,107 @@ write_zswap_config
 cp -a "$ZSWAP_SERVICE_CONFIG" "$TEMP_DIR/zswap-service-before"
 printf 'vm.swappiness=100\nvm.page-cluster=0\n' > "$SYSCTL_CONFIG"
 ZRAM_USED=0
-mixed_output=$(setup_zram 2>&1) || fail "mixed swap with legacy files should succeed: $mixed_output"
+mixed_output=$(
+    zram_interactive() { return 1; }
+    setup_zram 2>&1
+) || fail "mixed swap with legacy files should succeed: $mixed_output"
 assert_eq "$(cat "$TEMP_DIR/zswap-service-before")" "$(cat "$ZSWAP_SERVICE_CONFIG")" \
     "mixed swap leaves the legacy zswap unit untouched"
 assert_contains "$mixed_output" "旧版 zswap 纠偏文件" "mixed swap reports inherited zswap management"
 assert_contains "$mixed_output" "不修改" "mixed swap does not claim to have restored the old policy"
+
+# fstab noauto 不算开机启用的磁盘 swap；只有 auto（含隐式 auto）才算混合。
+reset_sandbox
+printf '/dev/vdb1 none swap sw,noauto 0 0\n' > "$SB_FSTAB"
+assert_fail "noauto swap is not treated as active disk swap" fstab_auto_disk_swap_present
+assert_fail "noauto-only fstab is not mixed" non_zram_swap_present
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+assert_ok "plain swap line counts as boot-enabled" fstab_auto_disk_swap_present
+
+# 显式确认后：先成功配置 Zram，再准备纯 Zram 开机配置并迁移 fstab。
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\nUUID=1 none swap defaults 0 0\n/dev/vdc1 /data ext4 defaults 0 2\n' > "$SB_FSTAB"
+printf 'N\n' > "$ZSWAP_ENABLED"
+SWAPON_OUTPUT="/dev/vdb1"
+ZRAM_USED=0
+backup_system_configs
+migration_output=$(
+    zram_interactive() { return 0; }
+    confirm_switch_to_pure_zram() { return 0; }
+    setup_zram 2>&1
+) || fail "confirmed migration should succeed"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw,noauto 0 0" "disk swap line keeps device and gains noauto"
+assert_contains "$(cat "$SB_FSTAB")" "UUID=1 none swap defaults,noauto 0 0" "implicit auto swap line gains noauto"
+assert_eq 1 "$(find "$STATE_DIR" -maxdepth 1 -name 'fstab.before-zram-migration.*' | wc -l)" \
+    "fstab migration leaves one exact backup"
+assert_eq 100 "$(get_zram_sysctl_value vm.swappiness)" "pure boot sysctl is prepared"
+[[ -f "$ZSWAP_SERVICE_CONFIG" ]] || fail "pure boot zswap config is prepared"
+pass "pure boot zswap config is prepared"
+assert_contains "$migration_output" "当前运行中的磁盘 swap 仍在使用" "migration reports running swap stays active"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdc1 /data ext4 defaults 0 2" "non-swap fstab entry is preserved"
+assert_ok "active disk swap keeps the host in mixed mode after fstab edit" non_zram_swap_present
+assert_no_call "swapoff" "migration never swaps off the running disk swap"
+assert_no_call "sysctl -p" "migration does not apply VM values now"
+assert_no_call "restart linux-setup-disable-zswap" "migration does not restart zswap now"
+
+# 准备失败时 fstab 必须保持原样，且本轮写入的开机配置回滚。
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+printf 'vm.swappiness=60\n' > "$SYSCTL_CONFIG"
+backup_system_configs
+ZRAM_USED=0
+prep_failed=0
+(
+    zram_interactive() { return 0; }
+    confirm_switch_to_pure_zram() { return 0; }
+    write_zswap_config() { return 1; }
+    setup_zram
+) >/dev/null 2>&1 || prep_failed=$?
+assert_eq 1 "$prep_failed" "failed boot preparation aborts migration"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw 0 0" "failed preparation leaves fstab untouched"
+assert_eq 0 "$(find "$STATE_DIR" -maxdepth 1 -name 'fstab.before-zram-migration.*' | wc -l)" \
+    "failed preparation skips the fstab backup"
+assert_eq 60 "$(get_zram_sysctl_value vm.swappiness)" "failed preparation restores the previous sysctl"
+
+# 保留混合时，可撤回本模块旧策略，宿主自定义文件保留。
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+seed_sysctl 100
+write_zswap_config
+printf 'vm.swappiness=10\n' > "$SYSCTL_CONFIG.host"
+ZRAM_USED=0
+backup_system_configs
+retract_output=$(
+    zram_interactive() { return 0; }
+    confirm_switch_to_pure_zram() { return 1; }
+    confirm_retract_legacy_policy() { return 0; }
+    setup_zram 2>&1
+) || fail "mixed mode should retract legacy policy"
+[[ ! -e "$SYSCTL_CONFIG" && ! -e "$ZSWAP_SERVICE_CONFIG" &&
+    ! -e "$ZRAM_SWAP_DROPIN" && ! -e "$SWAP_TARGET_DROPIN" ]] ||
+    fail "legacy module policy should be removed"
+pass "legacy module sysctl, zswap unit, and both drop-ins are removed"
+[[ -f "$SYSCTL_CONFIG.host" ]] || fail "host-owned sysctl must be preserved"
+pass "host-owned sysctl is preserved"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw 0 0" "retraction leaves fstab unchanged"
+assert_contains "$retract_output" "已撤回本模块旧的 Zram 全局策略" "retraction is reported"
+assert_no_call "swapoff" "retraction never swaps off disk swap"
+
+# 无人值守时不提示、不迁移。
+reset_sandbox
+seed_active_device "$TARGET_SIZE" 60
+printf '/dev/vdb1 none swap sw 0 0\n' > "$SB_FSTAB"
+ZRAM_USED=0
+backup_system_configs
+unattended_output=$(
+    zram_interactive() { return 1; }
+    setup_zram 2>&1
+) || fail "unattended mixed run should succeed"
+assert_contains "$unattended_output" "无人值守" "unattended run reports retention"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw 0 0" "unattended run leaves fstab unchanged"
 
 # ---------------------------------------------------------------- status display
 
