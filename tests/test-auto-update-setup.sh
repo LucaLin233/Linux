@@ -51,3 +51,20 @@ rm -f -- "$test_dir/install-attempted"
 grep -Fxq "0 1 * * 0 $fixture_script" "$test_dir/cron"
 cmp -s -- "$test_dir/original" "$fixture_script"
 printf 'PASS: a staging write error preserves the existing cron table and updater\n'
+
+expected_logrotate=$(cat <<'EOF'
+/var/log/auto-update.log {
+    weekly
+    maxsize 10M
+    rotate 4
+    compress
+    missingok
+    notifempty
+    create 0600 root root
+}
+EOF
+)
+actual_logrotate=$(render_update_logrotate_rule)
+[[ "$actual_logrotate" == "$expected_logrotate" ]] ||
+    { printf 'FAIL: logrotate rule does not match\n' >&2; exit 1; }
+printf 'PASS: logrotate rule keeps weekly/maxsize 10M and rename+create\n'
