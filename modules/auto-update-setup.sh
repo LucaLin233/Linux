@@ -215,8 +215,10 @@ $UPDATE_LOG {
 EOF
 }
 
-install_update_log_rotation() {
+install_update_log_rotation() (
     local staged
+    staged=$(mktemp) || return 1
+    trap 'rm -f -- "$staged"' EXIT
 
     if ! command -v logrotate >/dev/null 2>&1; then
         log "安装 logrotate..." "info"
@@ -226,15 +228,12 @@ install_update_log_rotation() {
         fi
     fi
 
-    staged=$(mktemp) || return 1
     if ! render_update_logrotate_rule > "$staged"; then
-        rm -f -- "$staged"
         log "生成日志轮转规则失败" "error"
         return 1
     fi
     # 先在 /tmp 校验规则，损坏的规则不进入 /etc/logrotate.d。
     if ! logrotate -d "$staged" >/dev/null; then
-        rm -f -- "$staged"
         log "日志轮转规则校验失败" "error"
         return 1
     fi
@@ -256,13 +255,11 @@ install_update_log_rotation() {
     fi
 
     if ! install -D -m 0644 "$staged" "$UPDATE_LOGROTATE"; then
-        rm -f -- "$staged"
         log "写入日志轮转规则失败：$UPDATE_LOGROTATE" "error"
         return 1
     fi
-    rm -f -- "$staged"
     echo "日志轮转: $UPDATE_LOG 每周或超过 10M 时轮转，保留 4 份"
-}
+)
 
 # === 更新脚本生成 ===
 create_update_script() {

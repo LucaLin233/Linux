@@ -243,6 +243,16 @@ run_linux_script "$RAW_BASE/system-customize.sh" sudo restore initial
 run_linux_script "$RAW_BASE/system-customize.sh" sudo help
 ```
 
+`auto-update-setup.sh` 的 `log-rotate` 只补 `/var/log/auto-update.log` 的轮转规则，不改
+Cron 时间、不执行更新，供已有主机补装。规则为 `weekly` 加 `maxsize 10M`、保留 4 份并压缩；
+10M 只在系统 logrotate 调度（通常是每日的 systemd timer 或 cron.daily）检查时才触发，不是
+实时截断。缺少 logrotate 时会先按发行版软件包补装。
+
+```bash
+RAW_BASE="https://raw.githubusercontent.com/LucaLin233/Linux/main/modules"
+run_linux_script "$RAW_BASE/auto-update-setup.sh" sudo log-rotate
+```
+
 `restore` 会统一恢复 MOTD、Locale 和 XanMod 软件源文件；默认恢复上一次运行前状态，
 `restore initial` 恢复首次运行前的可信状态。XanMod 的密钥、传统 list 与 Deb822 source
 按一个整体预检和恢复；任一状态缺失、冲突或未知时不会进行部分恢复。模块更新 `initial`/`previous`
