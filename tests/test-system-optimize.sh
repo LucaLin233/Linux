@@ -791,6 +791,8 @@ assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw,noauto 0 0" "disk s
 assert_contains "$(cat "$SB_FSTAB")" "UUID=1 none swap defaults,noauto 0 0" "implicit auto swap line gains noauto"
 assert_eq 1 "$(find "$STATE_DIR" -maxdepth 1 -name 'fstab.before-zram-migration.*' | wc -l)" \
     "fstab migration leaves one exact backup"
+backup_name=$(basename "$(find "$STATE_DIR" -maxdepth 1 -name 'fstab.before-zram-migration.*')")
+assert_contains "$migration_output" "restore-swap $backup_name" "migration prints the restore subcommand"
 assert_eq 100 "$(get_zram_sysctl_value vm.swappiness)" "pure boot sysctl is prepared"
 [[ -f "$ZSWAP_SERVICE_CONFIG" ]] || fail "pure boot zswap config is prepared"
 pass "pure boot zswap config is prepared"
@@ -798,6 +800,20 @@ assert_contains "$migration_output" "当前运行中的磁盘 swap 仍在使用"
 assert_contains "$(cat "$SB_FSTAB")" "/dev/vdc1 /data ext4 defaults 0 2" "non-swap fstab entry is preserved"
 assert_ok "active disk swap keeps the host in mixed mode after fstab edit" non_zram_swap_present
 assert_no_call "swapoff" "migration never swaps off the running disk swap"
+
+# restore-swap 只回写对应备份的 fstab，并保留非 swap 行。
+assert_ok "restore-swap restores the migrated fstab" restore_fstab_swap_backup "$backup_name" >/dev/null
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw 0 0" "restore-swap restores auto disk swap"
+assert_not_contains "$(cat "$SB_FSTAB")" "sw,noauto" "restore-swap removes the migration noauto"
+assert_contains "$(cat "$SB_FSTAB")" "/dev/vdc1 /data ext4 defaults 0 2" "restore-swap keeps non-swap entries"
+assert_no_call "swapoff" "restore-swap never swaps off running swap"
+assert_no_call "swapon" "restore-swap never activates swap"
+
+# 迁移后 fstab 又有新增项时，拒绝覆盖。
+printf '/dev/vdd1 /srv ext4 defaults 0 2\n' >> "$SB_FSTAB"
+changed=$(cat "$SB_FSTAB")
+assert_fail "restore-swap refuses a later-edited fstab" restore_fstab_swap_backup "$backup_name" >/dev/null 2>&1
+assert_eq "$changed" "$(cat "$SB_FSTAB")" "refused restore leaves fstab unchanged"
 assert_no_call "sysctl -p" "migration does not apply VM values now"
 assert_no_call "restart linux-setup-disable-zswap" "migration does not restart zswap now"
 

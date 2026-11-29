@@ -136,8 +136,10 @@ zswap 文件；运行时仍有磁盘 swap 就仍算混合，即使 fstab 已改�
 询问是否撤回并交还宿主；只删除带本模块标记的文件，宿主自定义配置保留。撤回与迁移都只改持久
 配置，本轮不切换运行中的 zswap/VM 值。
 
-fstab 迁移不在 `restore` 的自动回滚范围内，避免普通运行覆盖后续手工修改；需要撤销时按迁移时
-打印的 `fstab.before-zram-migration.*` 备份路径执行 `cp -a <备份> /etc/fstab`。
+fstab 迁移不在 `restore` 的自动回滚范围内，避免普通运行覆盖后续手工修改。迁移时会打印
+`system-optimize.sh restore-swap <备份名>` 命令；该子命令只把对应备份里的 fstab 磁盘 swap
+开机条目恢复回来，不动 VM/zswap 策略，也不执行 `swapon`/`swapoff`。若迁移后 fstab 还有其它
+改动，它会拒绝自动恢复并给出备份路径。
 
 当前只有 `mise-setup` 声明 `zsh-setup` 为强依赖；其他模块可以单独执行。
 SSH 模块要求系统已安装并运行 `openssh-server`；精简镜像请先执行 `sudo apt install -y openssh-server`。

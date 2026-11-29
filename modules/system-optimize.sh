@@ -657,21 +657,9 @@ rollback_pure_zram_boot_config() {
     return 0
 }
 
-migrate_fstab_swap_to_noauto() {
-    local backup
-    local target_dir
-    local temp_path
-
-    # 每次迁移独占一份精确备份，仅用于人工恢复，不自动覆盖可能已再改动的 fstab。
-    backup=$(mktemp "$STATE_DIR/fstab.before-zram-migration.XXXXXX") || return 1
-    if ! cp -a "$FSTAB" "$backup"; then
-        rm -f "$backup"
-        log "无法备份 fstab，未做任何迁移" "error"
-        return 1
-    fi
-    target_dir=$(dirname "$FSTAB")
-    temp_path=$(mktemp "$target_dir/.fstab.zram.XXXXXX") || return 1
-    if ! awk '
+# 把 fstab 中开机启用的磁盘 swap 渲染为 noauto；迁移和 restore-swap 共用同一结果。
+render_fstab_swap_noauto() {
+    awk '
         /^[[:space:]]*(#|$)/ { print; next }
         NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ {
             noauto = 0
@@ -691,7 +679,83 @@ migrate_fstab_swap_to_noauto() {
             }
         }
         { print $0 }
-    ' "$FSTAB" > "$temp_path"; then
+    ' "$1"
+}
+
+restore_fstab_swap_backup() {
+    local requested="$1"
+    local backup
+    local expected
+    local target_dir
+    local temp_path
+
+    case "$requested" in
+        */*) backup="$requested" ;;
+        *) backup="$STATE_DIR/$requested" ;;
+    esac
+    case "$(basename "$backup")" in
+        fstab.before-zram-migration.*) ;;
+        *)
+            log "不是本模块的 fstab 迁移备份：$requested" "error"
+            return 1
+            ;;
+    esac
+    if [[ "$(dirname "$backup")" != "$STATE_DIR" || ! -f "$backup" || -L "$backup" ]]; then
+        log "找不到可信的 fstab 迁移备份：$backup" "error"
+        return 1
+    fi
+
+    if cmp -s "$backup" "$FSTAB"; then
+        echo "fstab 已是该备份内容，无需恢复"
+        return 0
+    fi
+
+    # 由该备份渲染出的迁移结果；只有当前 fstab 与它逐字节一致才回写，避免覆盖迁移后的新增项。
+    expected=$(mktemp) || return 1
+    if ! render_fstab_swap_noauto "$backup" > "$expected"; then
+        rm -f "$expected"
+        log "无法渲染 fstab 迁移结果" "error"
+        return 1
+    fi
+    if ! cmp -s "$FSTAB" "$expected"; then
+        rm -f "$expected"
+        log "当前 fstab 与该备份的迁移结果不一致（迁移后可能还有其他改动），无法自动恢复；备份：$backup" "error"
+        log "请对比当前 /etc/fstab 与该备份后手工处理，未改动任何文件" "warn"
+        return 1
+    fi
+
+    target_dir=$(dirname "$FSTAB")
+    temp_path=$(mktemp "$target_dir/.fstab.restore.XXXXXX") || {
+        rm -f "$expected"
+        return 1
+    }
+    if ! cp -a "$backup" "$temp_path" ||
+        ! chmod --reference="$FSTAB" "$temp_path" ||
+        ! chown --reference="$FSTAB" "$temp_path" ||
+        ! mv -f "$temp_path" "$FSTAB"; then
+        rm -f "$temp_path" "$expected"
+        log "恢复 fstab 失败，未完成替换；备份：$backup" "error"
+        return 1
+    fi
+    rm -f "$expected"
+    echo "已恢复该备份中的 fstab 磁盘 swap 开机条目；运行中的 swap 未改动，重启后生效"
+}
+
+migrate_fstab_swap_to_noauto() {
+    local backup
+    local target_dir
+    local temp_path
+
+    # 每次迁移独占一份精确备份，仅用于人工恢复，不自动覆盖可能已再改动的 fstab。
+    backup=$(mktemp "$STATE_DIR/fstab.before-zram-migration.XXXXXX") || return 1
+    if ! cp -a "$FSTAB" "$backup"; then
+        rm -f "$backup"
+        log "无法备份 fstab，未做任何迁移" "error"
+        return 1
+    fi
+    target_dir=$(dirname "$FSTAB")
+    temp_path=$(mktemp "$target_dir/.fstab.zram.XXXXXX") || return 1
+    if ! render_fstab_swap_noauto "$FSTAB" > "$temp_path"; then
         rm -f "$temp_path"
         log "生成新的 fstab 失败，原文件未改动" "error"
         return 1
@@ -709,7 +773,7 @@ migrate_fstab_swap_to_noauto() {
     fi
     log "已将 /etc/fstab 中开机启用的磁盘 swap 置为 noauto；当前运行中的磁盘 swap 仍在使用，重启后才生效" "info"
     log "systemd 原生 .swap 优先于 fstab，其他启动管理者也可能另行激活；本模块不处理这些来源" "warn"
-    log "fstab 备份：$backup；恢复：cp -a '$backup' '$FSTAB'" "info"
+    log "fstab 备份：$backup；恢复：system-optimize.sh restore-swap $(basename "$backup")" "info"
     return 0
 }
 
@@ -2180,6 +2244,15 @@ main() {
 
     export SYSTEMD_PAGER=""
     export PAGER=""
+
+    if [[ "$action" == "restore-swap" ]]; then
+        if (( $# != 2 )); then
+            log "用法：system-optimize.sh restore-swap <备份名或路径>" "error"
+            exit 1
+        fi
+        restore_fstab_swap_backup "$2" || exit 1
+        return
+    fi
 
     if [[ "$action" == "restore" ]]; then
         if (( $# > 2 )); then
