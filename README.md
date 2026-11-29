@@ -400,6 +400,11 @@ run_linux_script https://raw.githubusercontent.com/LucaLin233/Linux/main/tools/x
 探测；系统定制模块仍使用其原有发行版策略。不支持、非 amd64、x86-64-v1，或目标包和正式仓库文件
 已经安全有效时，不要求 `--yes`。只有确需修改时才使用 `[y/N]`；无 TTY 必须显式传入 `--yes`。
 
+x86-64-v2 安装 `x64v2` 包，v3 和 v4 都安装 `x64v3` 包（XanMod 不提供 x64v4），v1 不支持。bookworm
+仓库只有 LTS 分支（没有 MAIN），因此 bookworm 选择 `linux-xanmod-lts-x64v2` 或
+`linux-xanmod-lts-x64v3`；trixie 和 noble 使用 MAIN 的 `linux-xanmod-x64v2` 或
+`linux-xanmod-x64v3`。查询 APT 候选版本时固定 `LC_ALL=C`，避免中文 Locale 下输出被翻译。
+
 生产环境中的正式 keyring、传统 list、Deb822 source 必须是 `root:root`、`0644` 的普通文件；测试模式
 要求当前测试 UID/GID 和同样的 `0644`。内容正确但类型、owner 或 mode 不安全仍会判定无效，只能在
 授权事务内通过随机 stage 重新生成。候选源和正式路径分别使用隔离 APT lists 验证，正式文件通过

@@ -27,7 +27,7 @@ make_layout() {
     mkdir -p "$root/etc/keyrings" "$root/etc/sources" "$root/run" "$root/tmp"
     printf 'VERSION_CODENAME=trixie\n' > "$root/os-release"
     printf '%s\n' \
-        'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma abm movbe xsave' \
+        'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 pni avx avx2 bmi1 bmi2 f16c fma abm movbe xsave' \
         > "$root/cpuinfo"
 }
 
@@ -155,6 +155,9 @@ for script in "$TOOL" "$MODULE"; do
     grep -Fq 'DEBIAN_FRONTEND=noninteractive apt-get install -y "$XANMOD_PLAN_TARGET_PACKAGE"' "$script" ||
         fail "$(basename "$script") kernel install is not explicit noninteractive"
     pass "$(basename "$script") uses explicit noninteractive kernel install"
+    grep -Fq 'LC_ALL=C apt-cache policy "$XANMOD_PLAN_TARGET_PACKAGE"' "$script" ||
+        fail "$(basename "$script") candidate query is not locale-stable"
+    pass "$(basename "$script") queries APT candidate in C locale"
 done
 
 (
@@ -172,29 +175,52 @@ done
 
 make_cpuinfo() { local file="$1"; shift; printf 'flags : %s\n' "$*" > "$file"; }
 V1='lm cmov cx8 fpu fxsr mmx syscall sse2'
-V2='cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3'
+V2='cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 pni'
 V3='avx avx2 bmi1 bmi2 f16c fma abm movbe xsave'
 V4='avx512f avx512bw avx512cd avx512dq avx512vl'
 make_cpuinfo "$TEST_DIR/v1.cpu" $V1
+make_cpuinfo "$TEST_DIR/v2-nosse3.cpu" $V1 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3
 make_cpuinfo "$TEST_DIR/v2.cpu" $V1 $V2
 make_cpuinfo "$TEST_DIR/v3.cpu" $V1 $V2 $V3
 make_cpuinfo "$TEST_DIR/v4.cpu" $V1 $V2 $V3 $V4
 assert_eq v1 "$(detect_x86_64_psabi_level "$TEST_DIR/v1.cpu")" "detect v1"
 assert_eq v2 "$(detect_x86_64_psabi_level "$TEST_DIR/v2.cpu")" "detect v2"
+assert_eq v1 "$(detect_x86_64_psabi_level "$TEST_DIR/v2-nosse3.cpu")" "v2 requires SSE3"
 assert_eq v3 "$(detect_x86_64_psabi_level "$TEST_DIR/v3.cpu")" "detect v3"
 assert_eq v4 "$(detect_x86_64_psabi_level "$TEST_DIR/v4.cpu")" "detect v4"
 assert_eq linux-xanmod-x64v2 "$(get_xanmod_package_for_psabi_level v2)" "v2 package mapping"
 assert_eq linux-xanmod-x64v3 "$(get_xanmod_package_for_psabi_level v4)" "v4 uses v3 package"
+assert_eq linux-xanmod-x64v3 "$(get_xanmod_package_for_psabi_level v3 trixie)" "trixie v3 package"
+assert_eq linux-xanmod-lts-x64v2 "$(get_xanmod_package_for_psabi_level v2 bookworm)" "bookworm v2 package"
+assert_eq linux-xanmod-lts-x64v3 "$(get_xanmod_package_for_psabi_level v3 bookworm)" "bookworm v3 package"
+assert_eq linux-xanmod-lts-x64v3 "$(get_xanmod_package_for_psabi_level v4 bookworm)" "bookworm v4 uses LTS v3 package"
+assert_eq linux-xanmod-x64v3 "$(get_xanmod_package_for_psabi_level v4 noble)" "noble v4 uses MAIN v3 package"
+(
+    uname() { echo 6.12.0-x64v4-xanmod1; }
+    assert_eq v4 "$(get_running_xanmod_psabi)" "running x64v4 suffix reports v4"
+)
 (
     is_amd64() { return 0; }
     detect_xanmod_package() { return 3; }
-    get_running_xanmod_package() { echo linux-xanmod-x64v2; }
+    get_running_xanmod_psabi() { echo v2; }
     get_os_codename() { echo trixie; }
     get_installed_xanmod_packages() { :; }
     package_is_installed() { return 1; }
     xanmod_repository_files_ready() { return 1; }
     resolve_xanmod_plan
     assert_eq linux-xanmod-x64v2 "$XANMOD_PLAN_TARGET_PACKAGE" "CPU unreadable plan reuses running XanMod branch"
+)
+
+(
+    is_amd64() { return 0; }
+    detect_xanmod_package() { return 3; }
+    get_running_xanmod_psabi() { echo v4; }
+    get_os_codename() { echo bookworm; }
+    get_installed_xanmod_packages() { :; }
+    package_is_installed() { return 1; }
+    xanmod_repository_files_ready() { return 1; }
+    resolve_xanmod_plan
+    assert_eq linux-xanmod-lts-x64v3 "$XANMOD_PLAN_TARGET_PACKAGE" "CPU unreadable v4 kernel plans bookworm LTS v3 package"
 )
 
 (
@@ -892,7 +918,7 @@ stage="$2"
 tool="$3"
 mkdir -p "$root/etc/keyrings" "$root/etc/sources" "$root/original" "$root/tmp"
 printf 'VERSION_CODENAME=trixie\n' > "$root/os-release"
-printf '%s\n' 'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma abm movbe xsave' > "$root/cpuinfo"
+printf '%s\n' 'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 pni avx avx2 bmi1 bmi2 f16c fma abm movbe xsave' > "$root/cpuinfo"
 printf old-key > "$root/original/key"
 ln -s "$root/original/key" "$root/etc/keyrings/xanmod.gpg"
 printf old-list > "$root/etc/sources/xanmod.list"
@@ -1413,7 +1439,7 @@ printf backup-key > "$root/key.gpg.previous-backup"; chmod 0600 "$root/key.gpg.p
 printf backup-list > "$root/release.list.previous-backup"; chmod 0600 "$root/release.list.previous-backup"
 printf backup-source > "$root/release.sources.previous-backup"; chmod 0600 "$root/release.sources.previous-backup"
 printf 'VERSION_CODENAME=trixie\n' > "$root/os-release"
-printf '%s\n' 'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3' > "$root/cpuinfo"
+printf '%s\n' 'flags : lm cmov cx8 fpu fxsr mmx syscall sse2 cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 pni' > "$root/cpuinfo"
 export XANMOD_TEST_MODE=1
 export XANMOD_KEYRING_PATH="$root/key.gpg"
 export XANMOD_SOURCE_LIST_PATH="$root/release.list"
@@ -2354,7 +2380,7 @@ pass "restore never removes a kernel package"
 MODULE_TESTS
 
 common_functions=(
-    get_os_codename xanmod_codename_safe is_amd64 package_is_installed get_running_xanmod_package
+    get_os_codename xanmod_codename_safe is_amd64 package_is_installed get_running_xanmod_psabi
     detect_x86_64_psabi_level get_xanmod_package_for_psabi_level detect_xanmod_package
     xanmod_regular_file_trusted set_xanmod_staged_file_metadata xanmod_keyring_valid
     xanmod_formal_keyring_valid xanmod_list_source_configured xanmod_deb822_source_configured
