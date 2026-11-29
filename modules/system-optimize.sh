@@ -125,6 +125,7 @@ init_module_paths() {
         SYSFS_ROOT="/sys"
         FSTAB="/etc/fstab"
         OS_RELEASE_FILE="/etc/os-release"
+        RUN_STATE_DIR="/run/linux-setup/system-optimize"
     else
         [[ -n "$test_root" ]] || module_path_error "LINUX_SETUP_TEST_ROOT 不能为空"
         [[ "$test_root" == /* ]] || module_path_error "LINUX_SETUP_TEST_ROOT 必须是绝对路径"
@@ -158,16 +159,19 @@ init_module_paths() {
         require_test_directory_path LINUX_SETUP_SYSFS_ROOT "$SYSFS_ROOT" "$real_root"
         require_test_leaf_path LINUX_SETUP_FSTAB "$FSTAB" "$real_root"
         require_test_leaf_path LINUX_SETUP_OS_RELEASE "$OS_RELEASE_FILE" "$real_root"
-        SYSTEM_TUNING_CONFIG="$(dirname "$ZRAM_CONFIG")/sysctl.d/99-system-optimize.conf"
+        SYSTEM_TUNING_CONFIG="$(dirname "$SYSCTL_CONFIG")/99-system-optimize.conf"
         JOURNALD_DROPIN="$(dirname "$ZRAM_CONFIG")/journald.conf.d/90-linux-setup.conf"
+        RUN_STATE_DIR="$real_root/run/linux-setup/system-optimize"
     fi
 
+    FSTAB_MIGRATION_PENDING="$RUN_STATE_DIR/fstab-migration.pending"
     ZSWAP_SERVICE_CONFIG="$(dirname "$ZRAM_CONFIG")/system/linux-setup-disable-zswap.service"
     ZRAM_SWAP_DROPIN="$(dirname "$ZRAM_CONFIG")/system/dev-zram0.swap.d/90-linux-setup-zswap.conf"
     SWAP_TARGET_DROPIN="$(dirname "$ZRAM_CONFIG")/system/swap.target.d/90-linux-setup-zswap.conf"
 
     if [[ "${LINUX_SETUP_TEST_MODE:-}" == "1" ]]; then
         require_test_derived_leaf SYSTEM_TUNING_CONFIG "$SYSTEM_TUNING_CONFIG" "$real_root"
+        require_test_derived_path RUN_STATE_DIR "$RUN_STATE_DIR" "$real_root"
         require_test_derived_leaf JOURNALD_DROPIN "$JOURNALD_DROPIN" "$real_root"
         require_test_derived_leaf ZSWAP_SERVICE_CONFIG "$ZSWAP_SERVICE_CONFIG" "$real_root"
         require_test_derived_leaf ZRAM_SWAP_DROPIN "$ZRAM_SWAP_DROPIN" "$real_root"
@@ -175,8 +179,8 @@ init_module_paths() {
     fi
 
     readonly ZRAM_CONFIG SYSCTL_CONFIG SYSTEM_TUNING_CONFIG JOURNALD_DROPIN THP_CONFIG \
-        STATE_DIR SYSFS_ROOT FSTAB OS_RELEASE_FILE ZSWAP_SERVICE_CONFIG ZRAM_SWAP_DROPIN \
-        SWAP_TARGET_DROPIN
+        STATE_DIR RUN_STATE_DIR FSTAB_MIGRATION_PENDING SYSFS_ROOT FSTAB OS_RELEASE_FILE \
+        ZSWAP_SERVICE_CONFIG ZRAM_SWAP_DROPIN SWAP_TARGET_DROPIN
 }
 
 init_module_paths
@@ -706,6 +710,10 @@ restore_fstab_swap_backup() {
     fi
 
     if cmp -s "$backup" "$FSTAB"; then
+        if ! rm -f "$FSTAB_MIGRATION_PENDING"; then
+            log "无法清除本次启动的迁移待重启状态：$FSTAB_MIGRATION_PENDING" "error"
+            return 1
+        fi
         echo "fstab 已是该备份内容，无需恢复"
         return 0
     fi
@@ -738,6 +746,10 @@ restore_fstab_swap_backup() {
         return 1
     fi
     rm -f "$expected"
+    if ! rm -f "$FSTAB_MIGRATION_PENDING"; then
+        log "已恢复 fstab，但无法清除本次启动的迁移待重启状态：$FSTAB_MIGRATION_PENDING" "error"
+        return 1
+    fi
     echo "已恢复该备份中的 fstab 磁盘 swap 开机条目；运行中的 swap 未改动，重启后生效"
 }
 
@@ -770,6 +782,9 @@ migrate_fstab_swap_to_noauto() {
         rm -f "$temp_path"
         log "替换 fstab 失败，原文件保持不变" "error"
         return 1
+    fi
+    if ! install -D -m 0600 /dev/null "$FSTAB_MIGRATION_PENDING"; then
+        log "无法记录本次启动的 fstab 迁移待重启状态：$FSTAB_MIGRATION_PENDING" "warn"
     fi
     log "已将 /etc/fstab 中开机启用的磁盘 swap 置为 noauto；当前运行中的磁盘 swap 仍在使用，重启后才生效" "info"
     log "systemd 原生 .swap 优先于 fstab，其他启动管理者也可能另行激活；本模块不处理这些来源" "warn"
@@ -1614,6 +1629,14 @@ setup_zram_apply() {
         if ! write_pending_marker "used-unknown" "$pending_file"; then
             return 1
         fi
+        if [[ "$swap_policy" == "pure" ]]; then
+            VM_APPLIED_ROUND=1
+            if ! apply_zram_sysctl; then
+                log "Zram sysctl 未能立即生效" "error"
+                show_swap_status
+                return 1
+            fi
+        fi
         show_swap_status
         # 保留本轮写入的待生效配置，不触发回滚；状态按降级上报。
         return 3
@@ -1624,6 +1647,14 @@ setup_zram_apply() {
         log "当前 Zram 已使用 ${used_bytes} 字节 Swap；新配置将在下次重启后生效" "warn"
         if ! write_pending_marker "used-bytes=${used_bytes}" "$pending_file"; then
             return 1
+        fi
+        if [[ "$swap_policy" == "pure" ]]; then
+            VM_APPLIED_ROUND=1
+            if ! apply_zram_sysctl; then
+                log "Zram sysctl 未能立即生效" "error"
+                show_swap_status
+                return 1
+            fi
         fi
         show_swap_status
         return 0
@@ -1707,7 +1738,9 @@ setup_zram() {
             /^[[:space:]]*(#|$)/ { next }
             NF >= 4 && $3 == "swap" && $1 !~ /^\/dev\/zram/ { print "  fstab swap: " $1 " " $4 }
         ' "$FSTAB" 2>/dev/null || true
-        if ! zram_interactive; then
+        if [[ -e "$FSTAB_MIGRATION_PENDING" ]]; then
+            log "本次启动已完成 fstab 迁移；运行中的磁盘 swap 仍在使用，重启后才成为纯 Zram；跳过旧策略撤回" "warn"
+        elif ! zram_interactive; then
             if zram_legacy_policy_present; then
                 log "无人值守：保留磁盘 swap 与宿主 swap 策略，不迁移；旧版 zswap 纠偏文件/VM sysctl 继承原状态，不修改" "warn"
             else

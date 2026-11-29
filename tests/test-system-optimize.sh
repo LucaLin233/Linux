@@ -646,6 +646,7 @@ pass "used pages leave a pending reconfigure marker"
 assert_no_call "systemctl stop" "used pages never stop the device"
 assert_no_call "swapoff" "used pages never call swapoff"
 assert_no_call "systemctl start dev-zram0.swap" "used pages never restart the device"
+assert_call "sysctl -p $SYSCTL_CONFIG" "used pages still apply the target VM values"
 
 reset_sandbox
 seed_active_device "ram * 7"
@@ -796,7 +797,19 @@ assert_contains "$migration_output" "sudo bash ./system-optimize.sh restore-swap
     "migration prints the local restore subcommand"
 migrated_fstab="$TEMP_DIR/migrated-fstab"
 cp "$SB_FSTAB" "$migrated_fstab"
-assert_eq 100 "$(get_zram_sysctl_value vm.swappiness)" "pure boot sysctl is prepared"
+[[ -f "$FSTAB_MIGRATION_PENDING" ]] || fail "migration must record the boot-scoped pending state"
+pass "migration records the boot-scoped pending state"
+
+# 同一次启动重跑：磁盘 swap 仍在用，报告待重启并保留刚准备的纯 Zram 配置。
+rerun_output=$(
+    zram_interactive() { return 0; }
+    confirm_retract_legacy_policy() { return 0; }
+    setup_zram 2>&1
+) || fail "rerun after migration should succeed: $rerun_output"
+assert_contains "$rerun_output" "本次启动已完成 fstab 迁移" "rerun reports that the switch waits for reboot"
+[[ -f "$FSTAB_MIGRATION_PENDING" ]] || fail "rerun must keep the boot-scoped pending state"
+pass "rerun keeps the boot-scoped pending state"
+assert_eq 100 "$(get_zram_sysctl_value vm.swappiness)" "pure boot sysctl survives the rerun without retraction"
 [[ -f "$ZSWAP_SERVICE_CONFIG" ]] || fail "pure boot zswap config is prepared"
 pass "pure boot zswap config is prepared"
 assert_contains "$migration_output" "当前运行中的磁盘 swap 仍在使用" "migration reports running swap stays active"
@@ -815,6 +828,8 @@ if (( EUID == 0 )); then
     assert_contains "$(cat "$SB_FSTAB")" "/dev/vdb1 none swap sw 0 0" "restore-swap restores auto disk swap"
     assert_not_contains "$(cat "$SB_FSTAB")" "sw,noauto" "restore-swap removes the migration noauto"
     assert_contains "$(cat "$SB_FSTAB")" "/dev/vdc1 /data ext4 defaults 0 2" "restore-swap keeps non-swap entries"
+    [[ ! -e "$FSTAB_MIGRATION_PENDING" ]] || fail "restore-swap must clear the boot-scoped pending state"
+    pass "restore-swap clears the boot-scoped pending state"
     assert_no_call "swapon" "restore-swap never activates swap"
     assert_no_call "swapoff" "restore-swap never swaps off running swap"
 
