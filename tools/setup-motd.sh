@@ -24,7 +24,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="5c36a6d573019a7135974b199c4eeca74876d1e5bc436d910db80e1c7c2a772e"
+readonly MOTD_PAYLOAD_SHA256="994857572414bb1f63e0104b980e461964d9884ba9329dd61f4fd3580b493b2c"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2287,7 +2287,7 @@ if [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
 fi
 
 ESC=$'\033'
-if [[ -n "${NO_COLOR+x}" || "${TERM:-}" == dumb ]]; then
+if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; then
     RESET=""; FG_RESET=""; TEXT=""; LABEL=""; DIM=""; HOST=""; RULE=""
     SYSTEM=""; CPU=""; ARCH=""; UPTIME=""; UPTIME_ACCENT=""; LOAD=""; TRACK=""
     KERNEL=""; LOGIN_SOURCE=""

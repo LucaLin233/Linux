@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 5c36a6d573019a7135974b199c4eeca74876d1e5bc436d910db80e1c7c2a772e "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 994857572414bb1f63e0104b980e461964d9884ba9329dd61f4fd3580b493b2c "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 # 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
 payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
@@ -427,6 +427,14 @@ pass "payload honours NO_COLOR without changing text"
 dumb_out=$(env TERM=dumb COLUMNS=80 bash "$TEST_DIR/t");
 [[ "$dumb_out" != *$'\033'* ]] || fail "dumb terminal still receives colour";
 pass "payload skips colour on dumb terminals"
+
+# 干净 Bash 没有收到 TERM 时会自建一个未导出的 TERM=dumb；那只是本地占位，
+# 不是调用方的无色请求，必须照常输出 ANSI。只有显式传入（导出）的 TERM=dumb 才无色。
+unset_term_out=$(env -u TERM COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
+[[ "$unset_term_out" == *$'\033'* ]] || fail "missing TERM lost colour";
+unset_term_text=$(printf '%s' "$unset_term_out"|sed -E $'s/\033\[[0-9;]*m//g');
+[[ "$unset_term_text" == "$colored_text" ]] || fail "missing TERM text differs from coloured text";
+pass "payload keeps colour when TERM is absent"
 
 mkdir "$TEST_DIR/bin-alert"
 cat >"$TEST_DIR/bin-alert/df"<<'DF'
