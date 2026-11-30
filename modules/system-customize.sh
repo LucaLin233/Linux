@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="47ebdac4dcbc001868e79aa550426c8bb32d273b09ad188f2fd6ad73c2ef712a"
+readonly MOTD_PAYLOAD_SHA256="22fb713f1c0e60f6a19a3b1b9629c3121a1f2e4f5890237163e7b74706ea3983"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -1735,6 +1735,23 @@ motd_write_payload(){ local destination="$1"; install -m 0755 /dev/stdin "$desti
 
 export LC_ALL=C
 
+motd_columns() {
+    local value="${COLUMNS:-}" digits
+    # PAM/run-parts 用 env -i 执行并重定向输出，既没有 COLUMNS 也不是 TTY；
+    # 只有直接运行在交互终端里才尝试 tput 取列宽。
+    if [[ ! "$value" =~ ^[0-9]+$ ]] && [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+        value=$(tput cols 2>/dev/null) || value=""
+    fi
+    # 先去掉前导零再校验位数，避免超长数字进入 10# 运算后回绕；08 等写法按十进制处理。
+    digits=${value#"${value%%[!0]*}"}
+    [[ "$digits" =~ ^[0-9]{1,4}$ ]] || { printf '40'; return; }
+    (( 10#$digits <= 1000 )) || { printf '40'; return; }
+    # 列宽未知或过窄时用 40 列紧凑兜底，避免 PAM 登录在窄屏上直接折行。
+    (( 10#$digits >= 20 )) || digits=20
+    printf '%s' "$digits"
+}
+COLS=$(motd_columns)
+
 hostname_value=$(hostname 2>/dev/null)
 [[ -n "$hostname_value" ]] || hostname_value=$(uname -n)
 kernel=$(uname -r)
@@ -1762,18 +1779,28 @@ else
 fi
 [[ -n "$uptime_value" ]] || uptime_value=-
 
+# 发行版：优先 os-release 的 NAME/VERSION_ID，其次 PRETTY_NAME，最后内核名。
 system_value=$(awk -F= '
     /^NAME=/ { name=$2; gsub(/^"|"$/, "", name) }
     /^VERSION_ID=/ { version=$2; gsub(/^"|"$/, "", version) }
+    /^VERSION=/ { long_version=$2; gsub(/^"|"$/, "", long_version) }
+    /^PRETTY_NAME=/ { pretty=$2; gsub(/^"|"$/, "", pretty) }
     END {
         sub(/ GNU\/Linux$/, "", name)
+        if (name == "") {
+            name=pretty
+            sub(/ GNU\/Linux.*$/, "", name)
+            sub(/[[:space:]]+Linux[[:space:]]+[0-9].*$/, "", name)
+        }
+        if (version == "") version=long_version
         if (name != "") printf "%s%s", name, (version != "" ? " " version : "")
     }
 ' /etc/os-release 2>/dev/null)
 [[ -n "$system_value" ]] || system_value=$(uname -s)
 
-cpu_model=-
-cpu_count_text=""
+# CPU：型号取 lscpu，回退 /proc/cpuinfo（x86 与 ARM 键名不同），最后回退架构。
+# 逻辑 CPU 数取 lscpu CPU(s)，回退 /proc/cpuinfo 处理器条目数。
+cpu_model=""
 cpu_count=0
 cpu_threads=
 cpu_cores=
@@ -1792,7 +1819,9 @@ if command -v lscpu >/dev/null 2>&1; then
     ')
     IFS='|' read -r cpu_model cpu_count cpu_threads cpu_cores cpu_sockets cpu_virtualized <<< "$cpu_meta"
 fi
-if [[ -z "$cpu_model" || "$cpu_model" == - ]]; then
+lscpu_ok=0
+if (( cpu_count > 0 )); then lscpu_ok=1; fi
+if [[ -z "$cpu_model" ]]; then
     cpu_model=$(awk -F: '
         /^model name[ \t]*:/ || /^Model[ \t]*:/ { sub(/^[ \t]+/, "", $2); print $2; exit }
     ' /proc/cpuinfo 2>/dev/null)
@@ -1802,12 +1831,19 @@ cpu_model=$(printf '%s' "$cpu_model" | sed -E 's/[[:space:]]+/ /g; s/[[:space:]]
 if [[ ! "$cpu_count" =~ ^[0-9]+$ ]] || (( cpu_count == 0 )); then
     cpu_count=$(awk '/^processor[ \t]*:/ { count++ } END { print count + 0 }' /proc/cpuinfo 2>/dev/null)
 fi
+# lscpu 已给出拓扑时以它为准；只有 lscpu 缺数据才回退 /proc/cpuinfo，
+# 避免在虚拟化 CI runner 或容器里用宿主 flag 覆盖被模拟的物理机。
+if [[ "$lscpu_ok" != 1 ]] && grep -qw 'hypervisor' /proc/cpuinfo 2>/dev/null; then
+    cpu_virtualized=1
+fi
+# 虚拟机只报 vCPU；物理机在核、线程、插槽自洽时报“N 核 M 线程”，否则报逻辑核数。
+cpu_count_text=""
 if [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
     if [[ "$cpu_virtualized" == 1 ]]; then
         cpu_count_text="（$cpu_count vCPU）"
     elif [[ "$cpu_threads" =~ ^[0-9]+$ && "$cpu_cores" =~ ^[0-9]+$ && "$cpu_sockets" =~ ^[0-9]+$ ]]; then
         physical_cores=$((cpu_cores * cpu_sockets))
-        if (( cpu_threads > 0 && physical_cores > 0 && physical_cores * cpu_threads == cpu_count )); then
+        if (( physical_cores > 0 && physical_cores * cpu_threads == cpu_count )); then
             if (( cpu_threads > 1 )); then
                 cpu_count_text="（$physical_cores 核 $cpu_count 线程）"
             else
@@ -1822,27 +1858,35 @@ if [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
 fi
 
 ESC=$'\033'
-RESET="${ESC}[0m"
-FG_RESET="${ESC}[39m"
-TEXT="${ESC}[38;2;248;248;242m"
-LABEL="${ESC}[38;2;168;181;217m"
-DIM="${ESC}[38;2;183;191;219m"
-HOST="${ESC}[38;2;139;233;253m"
-RULE="${ESC}[38;2;130;183;255m"
-SYSTEM="${ESC}[38;2;166;227;161m"
-DOT="${ESC}[38;2;166;227;161m"
-CPU="${ESC}[38;2;255;184;108m"
-ARCH="${ESC}[38;2;214;172;255m"
-UPTIME="${ESC}[38;2;186;194;222m"
-LOAD="${ESC}[38;2;137;220;235m"
-TRACK="${ESC}[38;2;83;91;120m"
-SECTION="${ESC}[38;2;98;114;164m"
-BOLD="${ESC}[1m"
-GREEN="${ESC}[38;2;80;250;123m"
-YELLOW="${ESC}[38;2;241;250;140m"
-RED="${ESC}[38;5;203m"
+if [[ -n "${NO_COLOR+x}" || "${TERM:-}" == dumb ]]; then
+    RESET=""; FG_RESET=""; TEXT=""; LABEL=""; DIM=""; HOST=""; RULE=""
+    SYSTEM=""; DOT=""; CPU=""; ARCH=""; UPTIME=""; LOAD=""; TRACK=""
+    SECTION=""; BOLD=""; GREEN=""; YELLOW=""; RED=""
+else
+    RESET="${ESC}[0m"
+    FG_RESET="${ESC}[39m"
+    TEXT="${ESC}[38;2;248;248;242m"
+    LABEL="${ESC}[38;2;168;181;217m"
+    DIM="${ESC}[38;2;183;191;219m"
+    HOST="${ESC}[38;2;139;233;253m"
+    RULE="${ESC}[38;2;130;183;255m"
+    SYSTEM="${ESC}[38;2;166;227;161m"
+    DOT="${ESC}[38;2;166;227;161m"
+    CPU="${ESC}[38;2;255;184;108m"
+    ARCH="${ESC}[38;2;214;172;255m"
+    UPTIME="${ESC}[38;2;186;194;222m"
+    LOAD="${ESC}[38;2;137;220;235m"
+    TRACK="${ESC}[38;2;83;91;120m"
+    SECTION="${ESC}[38;2;98;114;164m"
+    BOLD="${ESC}[1m"
+    GREEN="${ESC}[38;2;80;250;123m"
+    YELLOW="${ESC}[38;2;241;250;140m"
+    RED="${ESC}[38;5;203m"
+fi
 
 BAR_CELLS=6
+# 窄终端放不下占用条：先保证文字不折行，再考虑图形。
+(( COLS >= 40 )) || BAR_CELLS=0
 
 pick_color() {
     local percent="$1"
@@ -1891,12 +1935,112 @@ make_bar() {
 
 bar_fill() {
     local percent="$1"
+    [[ "$BAR_CELLS" -gt 0 ]] || { printf '0'; return; }
     awk -v value="$percent" -v cells="$BAR_CELLS" 'BEGIN {
         filled=int(value * cells / 100 + 0.5)
         if (filled > cells) filled=cells
         if (filled < 0) filled=0
         printf "%d", filled
     }'
+}
+
+# 终端显示宽度：ASCII 计 1 列，CJK 等 3/4 字节字符计 2 列，其余计 1 列。
+text_width() {
+    printf '%s' "$1" | sed -E $'s/\033\\[[0-9;]*m//g' | od -An -tu1 -v | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i
+                if (b < 128) width += 1
+                else if (b < 192) continue
+                else if (b < 224) width += 1
+                else width += 2
+            }
+        }
+        END { printf "%d", width + 0 }
+    '
+}
+
+# 在 LC_ALL=C 下按字节前缀切开再回退到完整字符，得到不超过 limit 列的前缀。
+# 结果放在 UTF8_HEAD / UTF8_REST；cut 永远是 UTF-8 边界，不会产生半个字符。
+utf8_cut() {
+    local text="$1" limit="$2" cut
+    cut=$(printf '%s' "$text" | od -An -tu1 -v | awk -v limit="$limit" '
+        { for (i = 1; i <= NF; i++) bytes[++n] = $i }
+        END {
+            width = 0; i = 1; cut = 0
+            while (i <= n) {
+                b = bytes[i]
+                if (b < 128) { step = 1; w = 1 }
+                else if (b < 192) { step = 1; w = 0 }
+                else if (b < 224) { step = 2; w = 1 }
+                else if (b < 240) { step = 3; w = 2 }
+                else { step = 4; w = 2 }
+                if (i + step - 1 > n) break
+                if (width + w > limit) break
+                width += w; i += step; cut = i - 1
+            }
+            printf "%d", cut
+        }
+    ')
+    UTF8_HEAD=${text:0:cut}
+    UTF8_REST=${text:cut}
+}
+
+# 逐段输出一行：整行放得下时与宽屏逐字节一致；否则按段换行，续行与正文对齐。
+# 超长段按完整字符切分（UTF-8 安全），不会切出半个中文或半个转义外的无效字节。
+print_row() {
+    local prefix_width="$1" prefix="$2"
+    shift 2
+    local segment plain="" total line width indent available cut
+    for segment in "$@"; do plain+="${segment#*|}"; done
+    total=$(( prefix_width + $(text_width "$plain") ))
+    printf '%s' "$prefix"
+    if (( total <= COLS )); then
+        for segment in "$@"; do
+            printf '%s%s%s' "${segment%%|*}" "${segment#*|}" "$FG_RESET"
+        done
+        printf '%s\n' "$RESET"
+        return 0
+    fi
+    line=$prefix_width
+    indent=$(printf '%*s' "$prefix_width" '')
+    for segment in "$@"; do
+        width=$(text_width "${segment#*|}")
+        if (( line > prefix_width && line + width > COLS )); then
+            printf '\n%s' "$indent"
+            line=$prefix_width
+        fi
+        cut=${segment#*|}
+        while [[ -n "$cut" ]] && (( line + $(text_width "$cut") > COLS )); do
+            available=$(( COLS - line ))
+            if (( available < 1 )); then
+                printf '\n%s' "$indent"
+                line=$prefix_width
+                available=$(( COLS - prefix_width ))
+            fi
+            utf8_cut "$cut" "$available"
+            if [[ -z "$UTF8_HEAD" ]]; then
+                # 单字符就超过一行：整体输出，交给终端软换行，绝不切碎字符。
+                printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
+                line=$(( line + $(text_width "$cut") ))
+                cut=""
+                break
+            fi
+            printf '%s%s%s' "${segment%%|*}" "$UTF8_HEAD" "$FG_RESET"
+            cut=$UTF8_REST
+            line=$(( line + $(text_width "$UTF8_HEAD") ))
+            if [[ -n "$cut" ]]; then
+                printf '\n%s' "$indent"
+                line=$prefix_width
+            fi
+        done
+        if [[ -z "$cut" ]]; then
+            continue
+        fi
+        printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
+        line=$(( line + $(text_width "$cut") ))
+    done
+    printf '%s\n' "$RESET"
 }
 
 load_average=$(awk '{printf "%.2f / %.2f / %.2f", $1, $2, $3}' /proc/loadavg 2>/dev/null)
@@ -1918,37 +2062,50 @@ if [[ -n "$memory_raw" ]]; then
     memory_total="${memory_rest%%|*}G"
     memory_percent="${memory_raw##*|}"
     memory_color=$(pick_color "$memory_percent" "memory")
-    memory_bar=$(make_bar "$(bar_fill "$memory_percent")" "$memory_color")
-    printf -v memory_capacity '%-13s ' "${memory_used} / ${memory_total}"
-    printf -v memory_percent_text '%5s' "${memory_percent}%"
-    memory_value="${TEXT}${memory_capacity}${memory_color}${memory_percent_text}${RESET} ${memory_bar}${RESET}"
+    if (( BAR_CELLS > 0 )); then
+        memory_bar=$(make_bar "$(bar_fill "$memory_percent")" "$memory_color")
+        printf -v memory_capacity '%-13s ' "${memory_used} / ${memory_total}"
+        printf -v memory_percent_text '%5s' "${memory_percent}%"
+        memory_segments=("${TEXT}|${memory_capacity}" "${memory_color}|${memory_percent_text}" "${RESET}| " "${RESET}|${memory_bar}")
+    else
+        memory_segments=("${TEXT}|${memory_used} / ${memory_total}" "${memory_color}| ${memory_percent}%")
+    fi
 else
-    memory_value="${TEXT}-${FG_RESET}"
+    memory_segments=("${TEXT}|-")
 fi
 
 disk_percent=$(df -P / 2>/dev/null | awk 'NR == 2 {gsub(/%/, "", $5); print $5}')
 if [[ "$disk_percent" =~ ^[0-9]+$ ]]; then
     disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s / %s", $3, $2}')
     disk_color=$(pick_color "$disk_percent" "disk")
-    disk_bar=$(make_bar "$(bar_fill "$disk_percent")" "$disk_color")
-    printf -v disk_capacity '%-13s ' "$disk_usage"
-    printf -v disk_percent_text '%5s' "${disk_percent}%"
-    disk_value="${TEXT}${disk_capacity}${disk_color}${disk_percent_text}${RESET} ${disk_bar}${RESET}"
+    if (( BAR_CELLS > 0 )); then
+        disk_bar=$(make_bar "$(bar_fill "$disk_percent")" "$disk_color")
+        printf -v disk_capacity '%-13s ' "$disk_usage"
+        printf -v disk_percent_text '%5s' "${disk_percent}%"
+        disk_segments=("${TEXT}|${disk_capacity}" "${disk_color}|${disk_percent_text}" "${RESET}| " "${RESET}|${disk_bar}")
+    else
+        disk_segments=("${TEXT}|${disk_usage}" "${disk_color}| ${disk_percent}%")
+    fi
 else
-    disk_value="${TEXT}-${FG_RESET}"
+    disk_segments=("${TEXT}|-")
 fi
 
+hero_width=$(( COLS - 2 ))
+(( hero_width <= 38 )) || hero_width=38
+hero_rule=""
+for (( hero_index = 0; hero_index < hero_width; hero_index++ )); do hero_rule+="─"; done
+
 printf '\n'
-printf '%s\n' "${RULE}│${RESET} ${BOLD}${TEXT}欢迎登录 ${HOST}${hostname_value}${RESET}"
-printf '%s\n' "${RULE}│${RESET} ${DIM}今天想做点什么？${RESET}"
-printf '%s\n' "${SECTION}$(printf '─%.0s' {1..38})${RESET}"
-printf '%s\n' " ${LABEL}系统${FG_RESET}  ${SYSTEM}${system_value} ${DOT}●${FG_RESET}"
-printf '%s\n' " ${LABEL}运行${FG_RESET}  ${UPTIME}${uptime_value}${FG_RESET}"
-printf '%s\n' " ${LABEL}CPU${FG_RESET}   ${CPU}${cpu_model}${TEXT}${cpu_count_text}${FG_RESET}"
-printf '%s\n' " ${LABEL}负载${FG_RESET}  ${LOAD}${load_average}${FG_RESET}"
-printf '%s\n' " ${LABEL}内存${FG_RESET}  ${memory_value}"
-printf '%s\n' " ${LABEL}根盘${FG_RESET}  ${disk_value}"
-printf '%s\n' " ${LABEL}内核${FG_RESET}  ${TEXT}${kernel}${ARCH}（${architecture}）${FG_RESET}"
+print_row 11 "${RULE}│${RESET} ${BOLD}${TEXT}欢迎登录 " "${HOST}|${hostname_value}"
+print_row 2 "${RULE}│${RESET} " "${DIM}|今天想做点什么？"
+printf '%s%s%s\n' "$SECTION" "$hero_rule" "$RESET"
+print_row 7 " ${LABEL}系统${FG_RESET}  " "${SYSTEM}|${system_value}" "${DOT}| ●"
+print_row 7 " ${LABEL}运行${FG_RESET}  " "${UPTIME}|${uptime_value}"
+print_row 7 " ${LABEL}CPU${FG_RESET}   " "${CPU}|${cpu_model}" "${TEXT}|${cpu_count_text}"
+print_row 7 " ${LABEL}负载${FG_RESET}  " "${LOAD}|${load_average}"
+print_row 7 " ${LABEL}内存${FG_RESET}  " "${memory_segments[@]}"
+print_row 7 " ${LABEL}根盘${FG_RESET}  " "${disk_segments[@]}"
+print_row 7 " ${LABEL}内核${FG_RESET}  " "${TEXT}|${kernel}" "${ARCH}|（${architecture}）"
 SCRIPT
 }
 

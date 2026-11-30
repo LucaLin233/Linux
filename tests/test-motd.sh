@@ -2,6 +2,9 @@
 set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.."&&pwd);
 readonly ROOT_DIR
+# 颜色断言必须与宿主环境无关：固定终端能力，无色分支单独显式测试。
+unset NO_COLOR
+export TERM=xterm-256color
 TEST_DIR=$(mktemp -d);
 readonly TEST_DIR
 fail(){ echo "FAIL: $*" >&2;
@@ -248,16 +251,17 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 47ebdac4dcbc001868e79aa550426c8bb32d273b09ad188f2fd6ad73c2ef712a "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
-payload_output=$(bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
+assert_eq 22fb713f1c0e60f6a19a3b1b9629c3121a1f2e4f5890237163e7b74706ea3983 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+# 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
+payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
 assert_eq "│ 欢迎登录 $(hostname)" "$(printf '%s\n' "$payload_lines" | sed -n '1p')" "payload welcome line";
 assert_eq '│ 今天想做点什么？' "$(printf '%s\n' "$payload_lines" | sed -n '2p')" "payload prompt line";
 assert_eq "$(printf '─%.0s' {1..38})" "$(printf '%s\n' "$payload_lines" | sed -n '3p')" "payload hero divider";
 assert_eq '系统,运行,CPU,负载,内存,根盘,内核' "$(printf '%s\n' "$payload_lines" | sed -n '4,10p' | awk '{printf "%s%s", sep, $1; sep=","}')" "payload info order";
 assert_eq 10 "$(printf '%s\n' "$payload_lines" | wc -l)" "payload panel line count";
-! bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
-raw_title=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
+! COLUMNS=80 bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
+raw_title=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
 [[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
 [[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
 pass "payload uses no background fill";
@@ -284,15 +288,181 @@ cat >"$TEST_DIR/bin-physical/lscpu"<<'LSCPU'
 printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  32' 'Thread(s) per core:  2' 'Core(s) per socket:  8' 'Socket(s):  2'
 LSCPU
 chmod 0700 "$TEST_DIR/bin-vm/lscpu" "$TEST_DIR/bin-physical/lscpu";
-cpu_line(){ PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
+cpu_line(){ COLUMNS=80 PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
 assert_eq ' CPU   Example EPYC（8 vCPU）' "$(cpu_line "$TEST_DIR/bin-vm")" "payload vm cpu label";
 assert_eq ' CPU   Example EPYC（16 核 32 线程）' "$(cpu_line "$TEST_DIR/bin-physical")" "payload physical cpu label";
-cpu_raw=$(PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
+cpu_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
 [[ "$cpu_raw" == *$'\033[38;2;255;184;108mExample EPYC'* ]] || fail "cpu model highlight color";
 [[ "$cpu_raw" == *$'\033[38;2;248;248;242m（8 vCPU）'* ]] || fail "cpu count normal color";
-kernel_raw=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
+kernel_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
 [[ "$kernel_raw" == *$'\033[38;2;214;172;255m（'* ]] || fail "architecture color";
 pass "payload cpu and architecture colors"
+
+# 独立宽度判据：直接用 coreutils 在 UTF-8 locale 下的 wc -L 计算显示列宽，
+# 不复刻载荷内部基于 LC_ALL=C 字节的算法，避免同一缺陷两边一起错。
+widest_line(){
+    local out="$1" line max=0 w;
+    while IFS= read -r line; do
+        line=$(printf '%s' "$line"|sed -E $'s/\033\[[0-9;]*m//g');
+        w=$(printf '%s\n' "$line"|LC_ALL=C.UTF-8 wc -L);
+        w=${w//[[:space:]]/};
+        [[ -n "$w" ]] || w=0;
+        ((w>max))&&max=$w;
+    done < <(printf '%s\n' "$out");
+    printf '%s' "$max";
+}
+join_text(){ printf '%s' "$1"|sed -E $'s/\033\\[[0-9;]*m//g'|tr -d '[:space:]'; }
+
+mkdir "$TEST_DIR/bin-narrow"
+cat >"$TEST_DIR/bin-narrow/hostname"<<'HOST'
+#!/usr/bin/env bash
+printf '%s\n' 'hkpkb-edge-node-singapore-01.internal.example.net'
+HOST
+cat >"$TEST_DIR/bin-narrow/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  AMD EPYC 9654 96-Core Processor' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1' 'Hypervisor vendor:  KVM'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-narrow/hostname" "$TEST_DIR/bin-narrow/lscpu"
+
+for cols in 32 40 80; do
+    narrow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-narrow:$PATH" bash "$TEST_DIR/t");
+    width=$(widest_line "$narrow_out");
+    (( width <= cols )) || fail "payload line exceeds $cols columns: $width";
+    pass "payload fits $cols columns with long hostname and CPU model";
+    joined=$(join_text "$narrow_out");
+    [[ "$joined" == *"hkpkb-edge-node-singapore-01.internal.example.net"* ]] || fail "long hostname lost at $cols columns";
+    [[ "$joined" == *"192vCPU"* ]] || fail "virtual cpu count lost at $cols columns";
+    [[ "$joined" == *"欢迎登录"* ]] || fail "welcome text lost at $cols columns";
+    [[ "$joined" == *"今天想做点什么？"* ]] || fail "welcome prompt lost at $cols columns";
+    pass "payload keeps every field at $cols columns";
+done
+
+# 物理机夹具：lscpu 明确给出自洽拓扑且无 Hypervisor vendor，
+# 断言只依赖这份模拟输出，不受宿主 /proc/cpuinfo 的虚拟化标记影响。
+mkdir "$TEST_DIR/bin-physical-wide"
+cat >"$TEST_DIR/bin-physical-wide/hostname"<<'HOST'
+#!/usr/bin/env bash
+printf '%s\n' 'usnc-prod-edge-node-hkg-01.internal.example.com'
+HOST
+cat >"$TEST_DIR/bin-physical-wide/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  Intel(R) Xeon(R) Platinum 8488C' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-physical-wide/hostname" "$TEST_DIR/bin-physical-wide/lscpu";
+physical_out=$(COLUMNS=32 PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t");
+[[ "$(join_text "$physical_out")" == *"96核192线程"* ]] || fail "physical core/thread label lost at 32 columns";
+[[ "$(join_text "$physical_out")" == *"usnc-prod-edge-node-hkg-01.internal.example.com"* ]] || fail "long hostname lost at 32 columns";
+pass "payload keeps physical core and thread semantics at 32 columns"
+
+plain_out=$(env NO_COLOR=1 COLUMNS=80 bash "$TEST_DIR/t");
+[[ "$plain_out" != *$'\033'* ]] || fail "NO_COLOR output still contains escape sequences";
+[[ "$(join_text "$plain_out")" == "$(join_text "$(COLUMNS=80 bash "$TEST_DIR/t")")" ]] || fail "NO_COLOR text differs from colored text";
+pass "payload honours NO_COLOR without changing text"
+
+dumb_out=$(env TERM=dumb COLUMNS=80 bash "$TEST_DIR/t");
+[[ "$dumb_out" != *$'\033'* ]] || fail "dumb terminal still receives colour";
+pass "payload skips colour on dumb terminals"
+
+mkdir "$TEST_DIR/bin-alert"
+cat >"$TEST_DIR/bin-alert/df"<<'DF'
+#!/usr/bin/env bash
+case "$1" in
+    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' '/dev/vda1 100G 95G 5G 95% /' ;;
+    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vda1 104857600 99614720 5242880 95% /' ;;
+esac
+DF
+chmod 0700 "$TEST_DIR/bin-alert/df";
+alert_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-alert:$PATH" bash "$TEST_DIR/t");
+printf '%s\n' "$alert_raw"|sed -n '/根盘/p'|grep -qF $'\033[38;5;203m' || fail "critical disk usage must use the red warning colour";
+pass "payload marks critical usage with the red warning colour"
+
+mkdir "$TEST_DIR/bin-warn"
+cat >"$TEST_DIR/bin-warn/df"<<'DF'
+#!/usr/bin/env bash
+case "$1" in
+    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' '/dev/vda1 100G 75G 25G 75% /' ;;
+    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vda1 104857600 78643200 26214400 75% /' ;;
+esac
+DF
+chmod 0700 "$TEST_DIR/bin-warn/df";
+warn_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-warn:$PATH" bash "$TEST_DIR/t");
+printf '%s\n' "$warn_raw"|sed -n '/根盘/p'|grep -qF $'\033[38;2;241;250;140m' || fail "high disk usage must use the yellow warning colour";
+pass "payload marks high usage with the yellow warning colour"
+
+mkdir "$TEST_DIR/bin-cjk"
+cat >"$TEST_DIR/bin-cjk/hostname"<<'HOST'
+#!/usr/bin/env bash
+printf '%s\n' '香港边缘节点-零一号-生产环境-HKPK-EDGE-NODE-01'
+HOST
+cat >"$TEST_DIR/bin-cjk/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  AMD 霄龙 9654 九十六核处理器' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-cjk/hostname" "$TEST_DIR/bin-cjk/lscpu"
+for cols in 32 40 80; do
+    cjk_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-cjk:$PATH" bash "$TEST_DIR/t");
+    printf '%s' "$cjk_out" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || fail "non-ASCII payload is not valid UTF-8 at $cols columns";
+    cjk_width=$(widest_line "$cjk_out");
+    (( cjk_width <= cols )) || fail "non-ASCII payload exceeds $cols columns: $cjk_width";
+    cjk_joined=$(join_text "$cjk_out");
+    [[ "$cjk_joined" == *"香港边缘节点-零一号-生产环境-HKPK-EDGE-NODE-01"* ]] || fail "CJK hostname lost at $cols columns";
+    [[ "$cjk_joined" == *"AMD霄龙9654九十六核处理器"* ]] || fail "CJK CPU model lost at $cols columns";
+    pass "payload keeps UTF-8 text intact at $cols columns"
+done
+
+# PAM 入口（env -i + 输出重定向）没有 COLUMNS 也不是 TTY，必须走 40 列紧凑兜底，
+# 否则普通 SSH 登录在窄终端会继续折行。显式 COLUMNS=80 仍保持原 80 列布局。
+# 用最长夹具（中文主机名 + 长 CPU 型号）验证最坏情况的 40 列兜底。
+pam_like=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" bash "$TEST_DIR/t");
+pam_widest=$(widest_line "$pam_like");
+(( pam_widest > 0 )) || fail "PAM-like invocation rendered nothing";
+(( pam_widest <= 40 )) || fail "PAM-like invocation exceeds the 40 column fallback: $pam_widest";
+pass "PAM-like invocation without COLUMNS fits the 40 column fallback ($pam_widest)"
+
+[[ "$pam_like" == *"欢迎登录"* ]] || fail "PAM-like invocation lost the welcome line";
+[[ "$(join_text "$pam_like")" == *"今天想做点什么？"* ]] || fail "PAM-like invocation lost the welcome prompt";
+pass "PAM-like fallback keeps the welcome lines"
+
+coloness=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" COLUMNS=80 bash "$TEST_DIR/t");
+coloness_w=$(widest_line "$coloness");
+(( coloness_w <= 80 )) || fail "explicit COLUMNS=80 exceeds 80 columns: $coloness_w";
+coloness_lines=$(printf '%s\n' "$coloness"|sed '/^$/d'|wc -l);
+assert_eq 10 "$coloness_lines" "explicit COLUMNS=80 keeps the original single-column layout";
+pass "explicit COLUMNS=80 keeps the wide layout"
+
+# 超长数字不能进入 10# 运算后回绕；去前导零后超过 4 位或大于 1000 都回退 40。
+for cols in 12345678901234567890 0000012345678901234 99999 1001; do
+    overflow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1);
+    [[ "$overflow_out" != *"value too great for base"* && "$overflow_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error";
+    overflow_width=$(widest_line "$overflow_out");
+    (( overflow_width > 0 && overflow_width <= 40 )) || fail "COLUMNS=$cols did not fall back to 40 columns: $overflow_width";
+    pass "COLUMNS=$cols falls back to the 40 column default"
+done
+
+# COLUMNS 带前导零必须按十进制解析，不能触发八进制错误或回退到别的宽度。
+for cols in 00032 032 00080; do
+    numeric=$((10#$cols));
+    zero_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1);
+    [[ "$zero_out" != *"value too great for base"* && "$zero_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error";
+    zero_width=$(widest_line "$zero_out");
+    (( zero_width <= numeric )) || fail "COLUMNS=$cols wrapped to $zero_width columns instead of $numeric";
+    pass "COLUMNS=$cols is parsed as decimal $numeric"
+done
+mkdir "$TEST_DIR/bin-empty"
+cat >"$TEST_DIR/bin-empty/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+exit 1
+LSCPU
+cat >"$TEST_DIR/bin-empty/hostname"<<'HOST'
+#!/usr/bin/env bash
+exit 1
+HOST
+chmod 0700 "$TEST_DIR/bin-empty/lscpu" "$TEST_DIR/bin-empty/hostname";
+empty_out=$(COLUMNS=80 PATH="$TEST_DIR/bin-empty:$PATH" bash "$TEST_DIR/t");
+empty_joined=$(join_text "$empty_out");
+[[ -n "$empty_joined" && "$empty_joined" == *"CPU"* && "$empty_joined" == *"系统"* ]] || fail "payload lost fields when lscpu and hostname are unavailable";
+[[ "$empty_joined" != *"（）"* ]] || fail "payload printed empty parentheses";
+pass "payload falls back when CPU metadata and hostname are unavailable"
 (
  r="$TEST_DIR/source";
 mkdir -m700 "$r" "$r/lock";
