@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 22fb713f1c0e60f6a19a3b1b9629c3121a1f2e4f5890237163e7b74706ea3983 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 5c36a6d573019a7135974b199c4eeca74876d1e5bc436d910db80e1c7c2a772e "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 # 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
 payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
@@ -275,9 +275,43 @@ assert_eq 6 "$(bar_cells "$disk_line")" "disk bar has 6 cells";
 for plain_line in 4 5 6 7 10; do
     assert_eq 0 "$(bar_cells "$(printf '%s\n' "$payload_lines" | sed -n "${plain_line}p")")" "no bar on line $plain_line";
 done
-printf '%s\n' "$payload_lines" | sed -n '4p' | grep -q '●' || fail "system line dot";
+! printf '%s\n' "$payload_lines" | sed -n '4p' | grep -q '●' || fail "system line must not keep the green dot";
 assert_eq " 内核  $(uname -r)（$(uname -m)）" "$(printf '%s\n' "$payload_lines" | sed -n '10p')" "payload kernel arch";
 pass "payload bars limited to memory and root disk";
+# 定稿配色：主机名、系统版本、负载、标签、内核、架构，以及内存/根盘的正常态绿色。
+hero_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
+[[ "$hero_raw" == *$'\033[38;2;71;220;200m'*"$(hostname)"* ]] || fail "hostname must use #47DCC8";
+system_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '4p');
+[[ "$system_raw" == *$'\033[38;2;255;142;158m'*$'\033[1m'* ]] || fail "system version must be bold #FF8E9E";
+[[ "$system_raw" != *'●'* ]] || fail "system line must not carry the status dot";
+[[ "$system_raw" == *$'\033[38;2;168;181;217m系统'* ]] || fail "labels must use #A8B5D9";
+load_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '7p');
+[[ "$load_raw" == *$'\033[38;2;36;240;208m'* ]] || fail "load must use #24F0D0";
+kernel_raw_check=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
+[[ "$kernel_raw_check" == *$'\033[38;2;255;147;77m'*$'\033[1m'*"$(uname -r)"* ]] || fail "kernel must be bold #FF934D";
+[[ "$kernel_raw_check" == *$'\033[22m'*$'\033[38;2;163;178;196m（'* ]] || fail "architecture must be #A3B2C4 and leave the bold run";
+grep -qF 'GREEN="${ESC}[38;2;80;250;123m"' "$TEST_DIR/t" || fail "healthy memory/disk colour must stay #50FA7B";
+pass "payload adopts the approved log palette"
+mkdir "$TEST_DIR/bin-accent"
+cat >"$TEST_DIR/bin-accent/motd-fixture"<<'FIXTURE'
+#!/usr/bin/env bash
+awk() {
+    if [[ "${!#}" == /proc/uptime ]]; then
+        printf '%s\n' '90061.00 0.00 0.00' | command awk "${@:1:$#-1}"
+    else
+        command awk "$@"
+    fi
+}
+. "$1" ""
+FIXTURE
+chmod 0700 "$TEST_DIR/bin-accent/motd-fixture";
+uptime_out=$(COLUMNS=80 bash "$TEST_DIR/bin-accent/motd-fixture" "$TEST_DIR/t");
+uptime_raw=$(printf '%s\n' "$uptime_out" | sed '/^$/d' | sed -n '5p');
+payload_lines_stable=$(printf '%s\n' "$uptime_out" | sed -E $'s/\033\[[0-9;]*m//g' | sed 's/[[:space:]]*$//' | sed '/^$/d');
+[[ "$uptime_raw" == *$'\033[38;2;109;255;187m'*$'\033[1m1'* ]] || fail "uptime numbers must be bold #6DFFBB";
+[[ "$uptime_raw" == *$'\033[22m'*$'\033[38;2;186;194;222m 天'* ]] || fail "uptime units must leave bold and stay #BAC2DE";
+assert_eq ' 运行  1 天 1 小时' "$(printf '%s\n' "$payload_lines_stable" | sed -n '5p')" "uptime text stays byte-identical";
+pass "payload accent-colours uptime numbers only"
 mkdir "$TEST_DIR/bin-vm" "$TEST_DIR/bin-physical"
 cat >"$TEST_DIR/bin-vm/lscpu"<<'LSCPU'
 #!/usr/bin/env bash
@@ -295,7 +329,7 @@ cpu_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$
 [[ "$cpu_raw" == *$'\033[38;2;255;184;108mExample EPYC'* ]] || fail "cpu model highlight color";
 [[ "$cpu_raw" == *$'\033[38;2;248;248;242m（8 vCPU）'* ]] || fail "cpu count normal color";
 kernel_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
-[[ "$kernel_raw" == *$'\033[38;2;214;172;255m（'* ]] || fail "architecture color";
+[[ "$kernel_raw" == *$'\033[38;2;163;178;196m（'* ]] || fail "architecture color";
 pass "payload cpu and architecture colors"
 
 # 独立宽度判据：直接用 coreutils 在 UTF-8 locale 下的 wc -L 计算显示列宽，
@@ -377,7 +411,7 @@ df() {
         printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vda1 104857600 78643200 26214400 75% /'
     fi
 }
-. "$1"
+. "$1" ""
 FIXTURE
 chmod 0700 "$TEST_DIR/bin-stable/motd-fixture";
 plain_out=$(env NO_COLOR=1 COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
@@ -1500,4 +1534,294 @@ for rollback_impl in tool module; do
 )
 done
 
+
+# === 中文上次登录 hook（--last-login、PAM 插入、单一 sshd drop-in）===
+# 全部在合成 fixture 内，不读真实 lastlog、不碰现役服务。
+mkdir "$TEST_DIR/login-bin"
+cat >"$TEST_DIR/login-bin/lslogins"<<'LSLOGINS'
+#!/usr/bin/env bash
+# 与 Debian 13 现场一致：--help 只列 --lastlog/--lastlog2，功能上接受 *-file。
+if [[ "${1:-}" == --help ]]; then
+    printf '%s\n' ' --wtmp-file <path> --lastlog <path> --lastlog2 <path>' \
+        ' --time-format <type> --raw --noheadings --notruncate --output <list> --logins <list>'
+    exit 0
+fi
+# 旧版 util-linux 模拟：不认 --lastlog-file/--lastlog2-file，只认 --lastlog。
+if [[ "${LSLOGINS_FIXTURE_HELP:-full}" != full ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            --lastlog-file|--lastlog2-file) echo "lslogins: unrecognized option '$arg'" >&2; exit 1 ;;
+            --lastlog) [[ "${LSLOGINS_FIXTURE_HELP:-full}" != neither ]] || exit 1 ;;
+        esac
+    done
+fi
+[[ -n "${LSLOGINS_FIXTURE:-}" ]] || exit 1
+cat -- "$LSLOGINS_FIXTURE"
+LSLOGINS
+cat >"$TEST_DIR/login-bin/sshd"<<'SSHD'
+#!/usr/bin/env bash
+[[ -n "${SSHD_FIXTURE_LOG:-}" ]] && printf '%s\n' "$*" >>"$SSHD_FIXTURE_LOG"
+case "$1" in
+    -t) [[ "${SSHD_FIXTURE_T:-ok}" == ok ]] ;;
+    -T) [[ "${SSHD_FIXTURE_T:-ok}" == ok ]] && {
+            printf 'usepam %s\n' "${SSHD_FIXTURE_USEPAM:-yes}"
+            printf 'printlastlog %s\n' "${SSHD_FIXTURE_PRINTLASTLOG:-no}"
+        } ;;
+    *) exit 1 ;;
+esac
+SSHD
+cat >"$TEST_DIR/login-bin/reload-stub"<<'RELOAD'
+#!/usr/bin/env bash
+[[ -n "${SSHD_FIXTURE_LOG:-}" ]] && printf 'reload %s\n' "$1" >>"$SSHD_FIXTURE_LOG"
+if [[ "${MOTD_LOGIN_RELOAD_RESULT:-ok}" == ok ]]; then
+    exit 0
+fi
+# 失败只消耗一次，便于用例验证重试路径。
+MOTD_LOGIN_RELOAD_RESULT=ok
+exit 1
+RELOAD
+chmod 0700 "$TEST_DIR/login-bin/lslogins" "$TEST_DIR/login-bin/sshd" "$TEST_DIR/login-bin/reload-stub"
+
+login_fixture() {
+    local root="$1" hist="$2"
+    create_fixture "$root"; export_paths "$root"
+    cp "$TEST_DIR/t" "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
+    mkdir -m 0700 "$MOTD_ETC_ROOT/pam.d" "$MOTD_ETC_ROOT/ssh" "$MOTD_ETC_ROOT/ssh/sshd_config.d"
+    printf '%s\n' \
+        '@include common-auth' \
+        'session    optional     pam_motd.so  motd=/run/motd.dynamic' \
+        'session    optional     pam_motd.so noupdate' \
+        'session    optional     pam_mail.so standard noenv # [1]' >"$MOTD_ETC_ROOT/pam.d/sshd"
+    : >"$MOTD_ETC_ROOT/ssh/sshd_config.d/50-cloud-init.conf"
+    printf '%s\n' "$hist" >"$root/lslogins.out"
+    chmod 0600 "$root/lslogins.out"
+    : >"$root/pam_exec.so"
+    LSLOGINS_FIXTURE="$root/lslogins.out"
+    SSHD_FIXTURE_LOG="$root/sshd.log"
+    MOTD_LOGIN_PAM_EXEC="$root/pam_exec.so"
+    MOTD_LOGIN_SSH_SERVICE=sshd.service
+    MOTD_LOGIN_RELOAD_STUB="$TEST_DIR/login-bin/reload-stub"
+    export LSLOGINS_FIXTURE SSHD_FIXTURE_LOG MOTD_LOGIN_PAM_EXEC MOTD_LOGIN_SSH_SERVICE MOTD_LOGIN_RELOAD_STUB
+    export SSHD_FIXTURE_T=ok SSHD_FIXTURE_PRINTLASTLOG=no SSHD_FIXTURE_USEPAM=yes
+    # stub 目录前置：任何用例都不会落到真实 lslogins/sshd，避免读取真实登录记录。
+    PATH="$TEST_DIR/login-bin:$PATH"
+    export PATH
+    : >"$root/sshd.log"
+}
+login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash "$TEST_DIR/t" --last-login 2>&1; }
+
+(
+    root="$TEST_DIR/login-ipv4"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    [[ -f "$MOTD_LOGIN_PAM_SERVICE" ]] || fail "fixture pam service missing"
+    motd_login_hook_install >/dev/null 2>&1
+    grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" || fail "PAM hook not inserted"
+    grep -Fq '# linux-setup:managed-last-login' "$MOTD_LOGIN_DROPIN" || fail "sshd drop-in not written"
+    grep -Fxq 'PrintLastLog no' "$MOTD_LOGIN_DROPIN" || fail "drop-in must set PrintLastLog no"
+    [[ "$(grep -c 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE")" == 1 ]] || fail "hook must be inserted once"
+    awk '/pam_motd\.so/{m=NR} /linux-setup:last-login-hook/{h=NR} END{exit !(h==m+1)}' "$MOTD_LOGIN_PAM_SERVICE" || fail "hook must directly follow the last pam_motd line"
+    # 只 reload 活动服务，且必须是在 sshd 校验通过之后。
+    grep -Fxq 'reload sshd.service' "$SSHD_FIXTURE_LOG" || fail "install must reload the active ssh service"
+    pass "login hook installs one PAM line after pam_motd and one managed drop-in"
+)
+(
+    root="$TEST_DIR/login-idempotent"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    motd_login_hook_install >/dev/null 2>&1
+    after_first=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$after_first" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "second install must not add a second PAM line"
+    assert_eq 1 "$(grep -c 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE")" "hook stays single"
+    pass "install is idempotent and keeps one managed PAM line"
+)
+(
+    root="$TEST_DIR/login-admin-exec"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    printf '%s\n' 'session optional pam_exec.so /usr/local/bin/admin-hook' >>"$MOTD_LOGIN_PAM_SERVICE"
+    before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "admin pam_exec must block the hook"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "admin pam_exec conflict must not disable the English message"
+    pass "administrator pam_exec line keeps prior state"
+)
+(
+    root="$TEST_DIR/login-ipv6"; login_fixture "$root" '2026-12-01T03:25:52+08:00 2001:db8::42'
+    load_motd; motd_login_hook_install >/dev/null 2>&1
+    out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *'上次登录 2026-12-01 03:25:52'* ]] || fail "IPv6 last-login time line"
+    [[ "$plain" == *'来源 IP  2001:db8::42'* ]] || fail "IPv6 source uses 来源 IP"
+    [[ "$out" == *$'\033[38;2;248;248;242m2026-12-01 03:25:52'* ]] || fail "last-login time must be #F8F8F2"
+    [[ "$out" == *$'\033[38;2;255;121;198m2001:db8::42'* ]] || fail "source must be #FF79C6"
+    ! printf '%s' "$plain" | grep -q '欢迎登录\|系统  \|内核' || fail "--last-login must not repeat the welcome panel"
+    pass "IPv4/IPv6 time and source render in the approved colours"
+)
+(
+    root="$TEST_DIR/login-hostname"; login_fixture "$root" '2026-12-01T03:25:52+08:00 build.example.internal'
+    load_motd; out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *'来源     build.example.internal'* ]] || fail "hostname source uses 来源 label"
+    [[ "$plain" != *'来源 IP'* ]] || fail "hostname must not be labelled 来源 IP"
+    pass "hostname source uses 来源"
+)
+(
+    root="$TEST_DIR/login-nohistory"; login_fixture "$root" ''
+    load_motd; out=$(login_payload root)
+    [[ -z "$out" ]] || fail "missing history must print nothing, got: $out"
+    pass "missing history stays silent"
+)
+(
+    root="$TEST_DIR/login-ipnohost"; login_fixture "$root" '2026-12-01T03:25:52+08:00 '
+    load_motd; out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *'上次登录 2026-12-01 03:25:52'* ]] || fail "missing source must still print time"
+    [[ "$plain" != *'来源'* ]] || fail "missing source must omit the source row"
+    pass "missing source prints only the timestamp"
+)
+(
+    root="$TEST_DIR/login-nodep"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    # 空 PATH：command -v lslogins 失败，安装器必须在触碰任何文件前退出；
+    # 不用 mv 造缺失，避免回退到宿主的真实 lslogins 读真实 lastlog。
+    before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE"); before_hash=$(sha256sum "$MOTD_LOGIN_PAM_SERVICE")
+    PATH= motd_login_hook_install >/dev/null 2>&1
+    export LSLOGINS_FIXTURE_HELP=old
+    # 旧版只有 --lastlog：探测走 legacy 分支仍视为可用，不应静默跳过。
+    motd_login_hook_supported || fail "legacy lslogins with --lastlog must still be supported"
+    out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *'上次登录 2026-12-01 03:25:52'* ]] || fail "legacy lslogins fallback must render"
+    export LSLOGINS_FIXTURE_HELP=full
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "missing dependency leaves PAM untouched"
+    assert_eq "$before_hash" "$(sha256sum "$MOTD_LOGIN_PAM_SERVICE")" "missing dependency leaves PAM bytes"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "missing dependency must not disable the English message"
+    [[ ! -e "$MOTD_LOGIN_STATE_DIR" ]] || fail "missing dependency must not create hook state"
+    pass "missing dependency keeps the original English message"
+)
+(
+    root="$TEST_DIR/login-nocap"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    before_hash=$(sha256sum "$MOTD_LOGIN_PAM_SERVICE")
+    # 现代与 legacy 参数都不被接受：必须在写任何文件前放弃。
+    LSLOGINS_FIXTURE_HELP=neither motd_login_hook_install >/dev/null 2>&1
+    [[ ! -e "$MOTD_LOGIN_DROPIN" && ! -e "$MOTD_LOGIN_STATE_DIR" ]] || fail "unsupported lslogins must not install"
+    assert_eq "$before_hash" "$(sha256sum "$MOTD_LOGIN_PAM_SERVICE")" "unsupported lslogins leaves PAM untouched"
+    pass "unsupported lslogins keeps the original English message"
+)
+(
+    root="$TEST_DIR/login-conflict"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    rm -f "$MOTD_LOGIN_PAM_SERVICE"
+    printf '%s\n' 'session optional pam_unix.so' >"$MOTD_LOGIN_PAM_SERVICE"
+    motd_login_hook_install >/dev/null 2>&1
+    grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" && fail "admin PAM without anchor must be left alone"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "no drop-in without a valid anchor"
+    pass "administrator PAM conflict keeps prior state"
+)
+(
+    root="$TEST_DIR/login-sshd-fail"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    export SSHD_FIXTURE_T=fail
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "sshd -t failure restores PAM"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "sshd -t failure must remove the drop-in"
+    export SSHD_FIXTURE_T=ok
+    pass "sshd validation failure rolls back and keeps English"
+)
+(
+    root="$TEST_DIR/login-printlastlog"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd; before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    export SSHD_FIXTURE_PRINTLASTLOG=yes
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "unconfirmed PrintLastLog restores PAM"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "unconfirmed PrintLastLog must not stay installed"
+    export SSHD_FIXTURE_PRINTLASTLOG=no
+    pass "sshd -T must confirm PrintLastLog no before suppressing English"
+)
+(
+    root="$TEST_DIR/login-usepam-off"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd; before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    export SSHD_FIXTURE_USEPAM=no
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "UsePAM no restores PAM"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "UsePAM no must not disable the English message"
+    export SSHD_FIXTURE_USEPAM=yes
+    pass "english is only suppressed when the effective config uses PAM"
+)
+(
+    root="$TEST_DIR/login-residue"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    : >"$MOTD_ETC_ROOT/pam.d/.linux-setup-last-login.pam.0123456789abcdef0123456789abcdef"
+    motd_login_hook_install >/dev/null 2>&1
+    [[ ! -e "$MOTD_ETC_ROOT/pam.d/.linux-setup-last-login.pam.0123456789abcdef0123456789abcdef" ]] || fail "trusted residue must be cleaned"
+    grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" || fail "install must proceed after cleaning residue"
+    pass "crash residue next to /etc targets is cleaned before writing"
+)
+(
+    root="$TEST_DIR/login-rollback"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    pam_before=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    motd_login_hook_install >/dev/null 2>&1
+    [[ -e "$MOTD_LOGIN_DROPIN" ]] || fail "rollback fixture did not install"
+    motd_login_hook_restore >/dev/null 2>&1
+    assert_eq "$pam_before" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "restore reinstates PAM byte-for-byte"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "restore removes the drop-in it created"
+    [[ ! -e "$MOTD_LOGIN_STATE_DIR" ]] || fail "restore removes the hook state dir"
+    pass "restore reverses the drop-in before the PAM edit"
+)
+(
+    root="$TEST_DIR/login-preserve-existing"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    printf '# admin drop-in\nPrintLastLog yes\n' >"$MOTD_LOGIN_DROPIN"
+    before_dropin=$(cat "$MOTD_LOGIN_DROPIN"); before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_dropin" "$(cat "$MOTD_LOGIN_DROPIN")" "admin drop-in is left untouched"
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "admin drop-in conflict leaves PAM untouched"
+    motd_login_hook_restore >/dev/null 2>&1
+    assert_eq "$before_dropin" "$(cat "$MOTD_LOGIN_DROPIN")" "restore does not touch an admin drop-in"
+    pass "administrator drop-in blocks the hook and survives untouched"
+)
+(
+    root="$TEST_DIR/login-admin-edit-after"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    motd_login_hook_install >/dev/null 2>&1
+    printf 'PasswordAuthentication no\n' >>"$MOTD_LOGIN_DROPIN"
+    grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" || fail "fixture did not install"
+    motd_login_hook_restore >/dev/null 2>&1 || fail "restore after admin edit failed"
+    assert_eq 'PasswordAuthentication no' "$(cat "$MOTD_LOGIN_DROPIN")" "admin lines added after install survive restore"
+    ! grep -Fq 'PrintLastLog no' "$MOTD_LOGIN_DROPIN" || fail "only the managed block is stripped"
+    pass "recovery keeps administrator edits made after install"
+)
+(
+    root="$TEST_DIR/login-reload-install-fail"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    before_pam=$(cat "$MOTD_LOGIN_PAM_SERVICE")
+    export MOTD_LOGIN_RELOAD_RESULT=fail
+    motd_login_hook_install >/dev/null 2>&1
+    assert_eq "$before_pam" "$(cat "$MOTD_LOGIN_PAM_SERVICE")" "reload failure restores PAM"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "reload failure must remove the drop-in"
+    [[ ! -e "$MOTD_LOGIN_STATE_DIR" ]] || fail "reload failure must clear hook state"
+    export MOTD_LOGIN_RELOAD_RESULT=ok
+    pass "failed reload rolls the disk back to the English message"
+)
+(
+    root="$TEST_DIR/login-reload-restore-fail"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    motd_login_hook_install >/dev/null 2>&1
+    export MOTD_LOGIN_RELOAD_RESULT=fail
+    ! motd_login_hook_restore >/dev/null 2>&1 || fail "restore must report failure when reload fails"
+    grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" || fail "failed restore must keep the PAM hook"
+    [[ ! -e "$MOTD_LOGIN_DROPIN" ]] || fail "failed restore must already have the English drop-in back"
+    export MOTD_LOGIN_RELOAD_RESULT=ok
+    motd_login_hook_restore >/dev/null 2>&1 || fail "restore must succeed once reload works"
+    ! grep -Fq 'linux-setup:last-login-hook' "$MOTD_LOGIN_PAM_SERVICE" || fail "retried restore removes the hook"
+    pass "restore reloads the English message before dropping the PAM hook"
+)
+(
+    root="$TEST_DIR/login-legacy-snapshot"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    motd_run_locked_operation install
+    # 旧版本快照没有 hook 状态目录，恢复必须只处理 MOTD 组而不猜 hook 历史。
+    motd_login_hook_restore >/dev/null 2>&1
+    motd_run_locked_operation restore previous
+    assert_eq original "$(cat "$MOTD_ETC_ROOT/motd")" "legacy snapshot restore keeps working"
+    pass "legacy snapshot without hook state restores cleanly"
+)
 printf 'All MOTD rollback final validation tests passed.\n'
