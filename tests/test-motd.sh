@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 5c36a6d573019a7135974b199c4eeca74876d1e5bc436d910db80e1c7c2a772e "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 0537c91cb69d1c3360f3302ee515528abf4ba014f018735a1dbebf6ecbcce836 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 # 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
 payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
@@ -260,7 +260,7 @@ assert_eq '│ 今天想做点什么？' "$(printf '%s\n' "$payload_lines" | sed
 assert_eq "$(printf '─%.0s' {1..38})" "$(printf '%s\n' "$payload_lines" | sed -n '3p')" "payload hero divider";
 assert_eq '系统,运行,CPU,负载,内存,根盘,内核' "$(printf '%s\n' "$payload_lines" | sed -n '4,10p' | awk '{printf "%s%s", sep, $1; sep=","}')" "payload info order";
 assert_eq 10 "$(printf '%s\n' "$payload_lines" | wc -l)" "payload panel line count";
-! COLUMNS=80 bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
+! COLUMNS=80 bash "$TEST_DIR/t" | grep -qF $'\033[48;' || fail "payload must not paint a background";
 raw_title=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
 [[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
 [[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
@@ -278,20 +278,29 @@ done
 ! printf '%s\n' "$payload_lines" | sed -n '4p' | grep -q '●' || fail "system line must not keep the green dot";
 assert_eq " 内核  $(uname -r)（$(uname -m)）" "$(printf '%s\n' "$payload_lines" | sed -n '10p')" "payload kernel arch";
 pass "payload bars limited to memory and root disk";
-# 定稿配色：主机名、系统版本、负载、标签、内核、架构，以及内存/根盘的正常态绿色。
-hero_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
-[[ "$hero_raw" == *$'\033[38;2;71;220;200m'*"$(hostname)"* ]] || fail "hostname must use #47DCC8";
-system_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '4p');
-[[ "$system_raw" == *$'\033[38;2;255;142;158m'*$'\033[1m'* ]] || fail "system version must be bold #FF8E9E";
+# 主题自适应配色：PAM 输出没有终端主题提示，正文/标签/普通说明继承默认前景，
+# 强调项只用基本 ANSI 索引，由客户端主题决定明暗。固定的 256 色或真彩色会在浅色背景上消失。
+theme_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d');
+# 用计数断言而不是 `grep -q` 管道：`-q` 提前关闭管道可能触发 SIGPIPE，让禁用项静默通过。
+assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cF $'\033[38;' || true)" "payload must not use fixed truecolour or 256-colour foregrounds";
+assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[(9[0-7]|10[0-7])m' || true)" "payload must not use bright colour indices";
+hero_raw=$(printf '%s\n' "$theme_raw" | sed -n '1p');
+[[ "$hero_raw" == *$'\033[34m'*"$(hostname)"* ]] || fail "hostname must use theme blue";
+[[ "$hero_raw" == *$'\033[39m欢迎登录 '* ]] || fail "welcome text must inherit the default foreground";
+system_raw=$(printf '%s\n' "$theme_raw" | sed -n '4p');
+[[ "$system_raw" == *$'\033[35m'*$'\033[1m'* ]] || fail "system version must be bold theme magenta";
 [[ "$system_raw" != *'●'* ]] || fail "system line must not carry the status dot";
-[[ "$system_raw" == *$'\033[38;2;168;181;217m系统'* ]] || fail "labels must use #A8B5D9";
-load_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '7p');
-[[ "$load_raw" == *$'\033[38;2;36;240;208m'* ]] || fail "load must use #24F0D0";
-kernel_raw_check=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
-[[ "$kernel_raw_check" == *$'\033[38;2;255;147;77m'*$'\033[1m'*"$(uname -r)"* ]] || fail "kernel must be bold #FF934D";
-[[ "$kernel_raw_check" == *$'\033[22m'*$'\033[38;2;163;178;196m（'* ]] || fail "architecture must be #A3B2C4 and leave the bold run";
-grep -qF 'GREEN="${ESC}[38;2;80;250;123m"' "$TEST_DIR/t" || fail "healthy memory/disk colour must stay #50FA7B";
-pass "payload adopts the approved log palette"
+[[ "$system_raw" == *$'\033[39m系统'* ]] || fail "labels must inherit the default foreground";
+load_raw=$(printf '%s\n' "$theme_raw" | sed -n '7p');
+[[ "$load_raw" == *$'\033[36m'* ]] || fail "load must use theme cyan";
+kernel_raw_check=$(printf '%s\n' "$theme_raw" | sed -n '10p');
+[[ "$kernel_raw_check" == *$'\033[33m'*$'\033[1m'*"$(uname -r)"* ]] || fail "kernel must be bold theme yellow";
+[[ "$kernel_raw_check" == *$'\033[22m'*$'\033[39m（'* ]] || fail "architecture must inherit the default foreground and leave the bold run";
+hero_rule_raw=$(printf '%s\n' "$theme_raw" | sed -n '3p');
+[[ "$hero_rule_raw" == $'\033[39m'* ]] || fail "hero divider must inherit the default foreground";
+grep -qF 'GREEN="${ESC}[32m"' "$TEST_DIR/t" || fail "healthy memory/disk colour must use theme green";
+grep -qF 'TRACK="${ESC}[39m"' "$TEST_DIR/t" || fail "progress track must inherit the default foreground";
+pass "payload follows the terminal theme instead of fixed colours"
 mkdir "$TEST_DIR/bin-accent"
 cat >"$TEST_DIR/bin-accent/motd-fixture"<<'FIXTURE'
 #!/usr/bin/env bash
@@ -308,8 +317,8 @@ chmod 0700 "$TEST_DIR/bin-accent/motd-fixture";
 uptime_out=$(COLUMNS=80 bash "$TEST_DIR/bin-accent/motd-fixture" "$TEST_DIR/t");
 uptime_raw=$(printf '%s\n' "$uptime_out" | sed '/^$/d' | sed -n '5p');
 payload_lines_stable=$(printf '%s\n' "$uptime_out" | sed -E $'s/\033\[[0-9;]*m//g' | sed 's/[[:space:]]*$//' | sed '/^$/d');
-[[ "$uptime_raw" == *$'\033[38;2;109;255;187m'*$'\033[1m1'* ]] || fail "uptime numbers must be bold #6DFFBB";
-[[ "$uptime_raw" == *$'\033[22m'*$'\033[38;2;186;194;222m 天'* ]] || fail "uptime units must leave bold and stay #BAC2DE";
+[[ "$uptime_raw" == *$'\033[32m'*$'\033[1m1'* ]] || fail "uptime numbers must be bold theme green";
+[[ "$uptime_raw" == *$'\033[22m'*$'\033[39m 天'* ]] || fail "uptime units must leave bold and inherit the default foreground";
 assert_eq ' 运行  1 天 1 小时' "$(printf '%s\n' "$payload_lines_stable" | sed -n '5p')" "uptime text stays byte-identical";
 pass "payload accent-colours uptime numbers only"
 mkdir "$TEST_DIR/bin-vm" "$TEST_DIR/bin-physical"
@@ -326,10 +335,10 @@ cpu_line(){ COLUMNS=80 PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9
 assert_eq ' CPU   Example EPYC（8 vCPU）' "$(cpu_line "$TEST_DIR/bin-vm")" "payload vm cpu label";
 assert_eq ' CPU   Example EPYC（16 核 32 线程）' "$(cpu_line "$TEST_DIR/bin-physical")" "payload physical cpu label";
 cpu_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
-[[ "$cpu_raw" == *$'\033[38;2;255;184;108mExample EPYC'* ]] || fail "cpu model highlight color";
-[[ "$cpu_raw" == *$'\033[38;2;248;248;242m（8 vCPU）'* ]] || fail "cpu count normal color";
+[[ "$cpu_raw" == *$'\033[33mExample EPYC'* ]] || fail "cpu model must use theme yellow";
+[[ "$cpu_raw" == *$'\033[39m（8 vCPU）'* ]] || fail "cpu count must inherit the default foreground";
 kernel_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
-[[ "$kernel_raw" == *$'\033[38;2;163;178;196m（'* ]] || fail "architecture color";
+[[ "$kernel_raw" == *$'\033[39m（'* ]] || fail "architecture must inherit the default foreground";
 pass "payload cpu and architecture colors"
 
 # 独立宽度判据：直接用 coreutils 在 UTF-8 locale 下的 wc -L 计算显示列宽，
@@ -428,6 +437,14 @@ dumb_out=$(env TERM=dumb COLUMNS=80 bash "$TEST_DIR/t");
 [[ "$dumb_out" != *$'\033'* ]] || fail "dumb terminal still receives colour";
 pass "payload skips colour on dumb terminals"
 
+# 干净 Bash 没有收到 TERM 时会自建一个未导出的 TERM=dumb；那只是本地占位，
+# 不是调用方的无色请求，必须照常输出 ANSI。只有显式传入（导出）的 TERM=dumb 才无色。
+unset_term_out=$(env -u TERM COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
+[[ "$unset_term_out" == *$'\033'* ]] || fail "missing TERM lost colour";
+unset_term_text=$(printf '%s' "$unset_term_out"|sed -E $'s/\033\[[0-9;]*m//g');
+[[ "$unset_term_text" == "$colored_text" ]] || fail "missing TERM text differs from coloured text";
+pass "payload keeps colour when TERM is absent"
+
 mkdir "$TEST_DIR/bin-alert"
 cat >"$TEST_DIR/bin-alert/df"<<'DF'
 #!/usr/bin/env bash
@@ -438,7 +455,7 @@ esac
 DF
 chmod 0700 "$TEST_DIR/bin-alert/df";
 alert_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-alert:$PATH" bash "$TEST_DIR/t");
-printf '%s\n' "$alert_raw"|sed -n '/根盘/p'|grep -qF $'\033[38;5;203m' || fail "critical disk usage must use the red warning colour";
+printf '%s\n' "$alert_raw"|sed -n '/根盘/p'|grep -qF $'\033[31m' || fail "critical disk usage must use theme red";
 pass "payload marks critical usage with the red warning colour"
 
 mkdir "$TEST_DIR/bin-warn"
@@ -451,7 +468,7 @@ esac
 DF
 chmod 0700 "$TEST_DIR/bin-warn/df";
 warn_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-warn:$PATH" bash "$TEST_DIR/t");
-printf '%s\n' "$warn_raw"|sed -n '/根盘/p'|grep -qF $'\033[38;2;241;250;140m' || fail "high disk usage must use the yellow warning colour";
+printf '%s\n' "$warn_raw"|sed -n '/根盘/p'|grep -qF $'\033[33m' || fail "high disk usage must use theme yellow";
 pass "payload marks high usage with the yellow warning colour"
 
 mkdir "$TEST_DIR/bin-cjk"
@@ -1650,8 +1667,9 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
     [[ "$plain" == *'上次登录 2026-12-01 03:25:52'* ]] || fail "IPv6 last-login time line"
     [[ "$plain" == *'来源 IP  2001:db8::42'* ]] || fail "IPv6 source uses 来源 IP"
-    [[ "$out" == *$'\033[38;2;248;248;242m2026-12-01 03:25:52'* ]] || fail "last-login time must be #F8F8F2"
-    [[ "$out" == *$'\033[38;2;255;121;198m2001:db8::42'* ]] || fail "source must be #FF79C6"
+    [[ "$out" == *$'\033[39m2026-12-01 03:25:52'* ]] || fail "last-login time must inherit the default foreground"
+    [[ "$out" != *$'\033[38;'* ]] || fail "last-login must not carry a fixed RGB foreground"
+    [[ "$out" == *$'\033[35m2001:db8::42'* ]] || fail "source must use theme magenta"
     ! printf '%s' "$plain" | grep -q '欢迎登录\|系统  \|内核' || fail "--last-login must not repeat the welcome panel"
     pass "IPv4/IPv6 time and source render in the approved colours"
 )
