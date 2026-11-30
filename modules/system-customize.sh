@@ -1979,7 +1979,7 @@ motd_login_hook_pam_remove_line() {
 
 # 只撤本工具 drop-in 的三行；管理员后来追加的内容原样保留。
 motd_login_hook_dropin_restore() {
-    local stage remaining
+    local stage
     [[ -e "$MOTD_LOGIN_DROPIN" ]] || return 0
     stage=$(motd_login_stage_near "$MOTD_LOGIN_DROPIN" dropin) || return 1
     # 只删除"表头两行 + PrintLastLog no"这一整块；管理员自行添加的同名指令保留。
