@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="994857572414bb1f63e0104b980e461964d9884ba9329dd61f4fd3580b493b2c"
+readonly MOTD_PAYLOAD_SHA256="0537c91cb69d1c3360f3302ee515528abf4ba014f018735a1dbebf6ecbcce836"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2307,31 +2307,34 @@ if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; th
     KERNEL=""; LOGIN_SOURCE=""
     SECTION=""; BOLD=""; UNBOLD=""; GREEN=""; YELLOW=""; RED=""
 else
+    # PAM 输出时拿不到终端主题提示，固定真彩色会在浅色主题上失去对比。
+    # 正文、标签和普通说明用默认前景（39），由终端主题决定明暗；
+    # 强调项只用基本 ANSI 主题索引（30-37），让客户端映射到自己的调色板。
     RESET="${ESC}[0m"
     FG_RESET="${ESC}[39m"
-    TEXT="${ESC}[38;2;248;248;242m"
-    LABEL="${ESC}[38;2;168;181;217m"
-    DIM="${ESC}[38;2;183;191;219m"
-    HOST="${ESC}[38;2;71;220;200m"
-    RULE="${ESC}[38;2;130;183;255m"
-    SYSTEM="${ESC}[38;2;255;142;158m"
-    CPU="${ESC}[38;2;255;184;108m"
-    ARCH="${ESC}[38;2;163;178;196m"
-    UPTIME="${ESC}[38;2;186;194;222m"
-    UPTIME_ACCENT="${ESC}[38;2;109;255;187m"
-    LOAD="${ESC}[38;2;36;240;208m"
-    KERNEL="${ESC}[38;2;255;147;77m"
-    LOGIN_SOURCE="${ESC}[38;2;255;121;198m"
-    TRACK="${ESC}[38;2;83;91;120m"
-    SECTION="${ESC}[38;2;98;114;164m"
+    TEXT="${ESC}[39m"
+    LABEL="${ESC}[39m"
+    DIM="${ESC}[39m"
+    HOST="${ESC}[34m"
+    RULE="${ESC}[39m"
+    SYSTEM="${ESC}[35m"
+    CPU="${ESC}[33m"
+    ARCH="${ESC}[39m"
+    UPTIME="${ESC}[39m"
+    UPTIME_ACCENT="${ESC}[32m"
+    LOAD="${ESC}[36m"
+    KERNEL="${ESC}[33m"
+    LOGIN_SOURCE="${ESC}[35m"
+    TRACK="${ESC}[39m"
+    SECTION="${ESC}[39m"
     BOLD="${ESC}[1m"
     UNBOLD="${ESC}[22m"
-    GREEN="${ESC}[38;2;80;250;123m"
-    YELLOW="${ESC}[38;2;241;250;140m"
-    RED="${ESC}[38;5;203m"
+    GREEN="${ESC}[32m"
+    YELLOW="${ESC}[33m"
+    RED="${ESC}[31m"
 fi
 
-# 运行时长：数字用强调色加粗，单位沿用灰蓝且显式退出粗体，避免继承前缀的字重。
+# 运行时长：数字用强调色加粗，单位用默认前景且显式退出粗体，避免继承前缀的字重。
 uptime_segments=()
 for uptime_part in "${uptime_parts[@]}"; do
     case "${uptime_part%%|*}" in
