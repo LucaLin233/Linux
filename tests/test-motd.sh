@@ -251,16 +251,17 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq f187ee3d7bcae2c8128f41e4f7df545fc1c7545c7ae3c54fbb3bae9e381a7b84 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
-payload_output=$(bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
+assert_eq 22fb713f1c0e60f6a19a3b1b9629c3121a1f2e4f5890237163e7b74706ea3983 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+# 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
+payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
 assert_eq "│ 欢迎登录 $(hostname)" "$(printf '%s\n' "$payload_lines" | sed -n '1p')" "payload welcome line";
 assert_eq '│ 今天想做点什么？' "$(printf '%s\n' "$payload_lines" | sed -n '2p')" "payload prompt line";
 assert_eq "$(printf '─%.0s' {1..38})" "$(printf '%s\n' "$payload_lines" | sed -n '3p')" "payload hero divider";
 assert_eq '系统,运行,CPU,负载,内存,根盘,内核' "$(printf '%s\n' "$payload_lines" | sed -n '4,10p' | awk '{printf "%s%s", sep, $1; sep=","}')" "payload info order";
 assert_eq 10 "$(printf '%s\n' "$payload_lines" | wc -l)" "payload panel line count";
-! bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
-raw_title=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
+! COLUMNS=80 bash "$TEST_DIR/t" | grep -qF $'\033[48;5;' || fail "payload must not paint a background";
+raw_title=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
 [[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
 [[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
 pass "payload uses no background fill";
@@ -287,13 +288,13 @@ cat >"$TEST_DIR/bin-physical/lscpu"<<'LSCPU'
 printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  32' 'Thread(s) per core:  2' 'Core(s) per socket:  8' 'Socket(s):  2'
 LSCPU
 chmod 0700 "$TEST_DIR/bin-vm/lscpu" "$TEST_DIR/bin-physical/lscpu";
-cpu_line(){ PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
+cpu_line(){ COLUMNS=80 PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
 assert_eq ' CPU   Example EPYC（8 vCPU）' "$(cpu_line "$TEST_DIR/bin-vm")" "payload vm cpu label";
 assert_eq ' CPU   Example EPYC（16 核 32 线程）' "$(cpu_line "$TEST_DIR/bin-physical")" "payload physical cpu label";
-cpu_raw=$(PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
+cpu_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
 [[ "$cpu_raw" == *$'\033[38;2;255;184;108mExample EPYC'* ]] || fail "cpu model highlight color";
 [[ "$cpu_raw" == *$'\033[38;2;248;248;242m（8 vCPU）'* ]] || fail "cpu count normal color";
-kernel_raw=$(bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
+kernel_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
 [[ "$kernel_raw" == *$'\033[38;2;214;172;255m（'* ]] || fail "architecture color";
 pass "payload cpu and architecture colors"
 
@@ -413,12 +414,7 @@ done
 # 否则普通 SSH 登录在窄终端会继续折行。显式 COLUMNS=80 仍保持原 80 列布局。
 # 用最长夹具（中文主机名 + 长 CPU 型号）验证最坏情况的 40 列兜底。
 pam_like=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" bash "$TEST_DIR/t");
-pam_widest=0;
-while IFS= read -r pam_line; do
-    pam_w=$(printf '%s\n' "$pam_line"|LC_ALL=C.UTF-8 wc -L);
-    pam_w=${pam_w//[[:space:]]/};
-    (( ${pam_w:-0} > pam_widest )) && pam_widest=$pam_w;
-done < <(printf '%s\n' "$pam_like"|sed -E $'s/\033\[[0-9;]*m//g');
+pam_widest=$(widest_line "$pam_like");
 (( pam_widest > 0 )) || fail "PAM-like invocation rendered nothing";
 (( pam_widest <= 40 )) || fail "PAM-like invocation exceeds the 40 column fallback: $pam_widest";
 pass "PAM-like invocation without COLUMNS fits the 40 column fallback ($pam_widest)"
@@ -433,6 +429,15 @@ coloness_w=$(widest_line "$coloness");
 coloness_lines=$(printf '%s\n' "$coloness"|sed '/^$/d'|wc -l);
 assert_eq 10 "$coloness_lines" "explicit COLUMNS=80 keeps the original single-column layout";
 pass "explicit COLUMNS=80 keeps the wide layout"
+
+# 超长数字不能进入 10# 运算后回绕；去前导零后超过 4 位或大于 1000 都回退 40。
+for cols in 12345678901234567890 0000012345678901234 99999 1001; do
+    overflow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1);
+    [[ "$overflow_out" != *"value too great for base"* && "$overflow_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error";
+    overflow_width=$(widest_line "$overflow_out");
+    (( overflow_width > 0 && overflow_width <= 40 )) || fail "COLUMNS=$cols did not fall back to 40 columns: $overflow_width";
+    pass "COLUMNS=$cols falls back to the 40 column default"
+done
 
 # COLUMNS 带前导零必须按十进制解析，不能触发八进制错误或回退到别的宽度。
 for cols in 00032 032 00080; do

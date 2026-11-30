@@ -24,7 +24,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="f187ee3d7bcae2c8128f41e4f7df545fc1c7545c7ae3c54fbb3bae9e381a7b84"
+readonly MOTD_PAYLOAD_SHA256="22fb713f1c0e60f6a19a3b1b9629c3121a1f2e4f5890237163e7b74706ea3983"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -1722,19 +1722,19 @@ motd_write_payload(){ local destination="$1"; install -m 0755 /dev/stdin "$desti
 export LC_ALL=C
 
 motd_columns() {
-    local value="${COLUMNS:-}" width
+    local value="${COLUMNS:-}" digits
     # PAM/run-parts 用 env -i 执行并重定向输出，既没有 COLUMNS 也不是 TTY；
     # 只有直接运行在交互终端里才尝试 tput 取列宽。
     if [[ ! "$value" =~ ^[0-9]+$ ]] && [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
         value=$(tput cols 2>/dev/null) || value=""
     fi
-    # 列宽未知时用 40 列紧凑兜底，避免 PAM 登录在窄屏上直接折行。
-    [[ "$value" =~ ^[0-9]+$ ]] || { printf '40'; return; }
-    # 十进制解析，避免前导零被当成八进制（08 会直接报错）。
-    width=$((10#$value))
-    (( width <= 1000 )) || { printf '40'; return; }
-    (( width >= 20 )) || width=20
-    printf '%s' "$width"
+    # 先去掉前导零再校验位数，避免超长数字进入 10# 运算后回绕；08 等写法按十进制处理。
+    digits=${value#"${value%%[!0]*}"}
+    [[ "$digits" =~ ^[0-9]{1,4}$ ]] || { printf '40'; return; }
+    (( 10#$digits <= 1000 )) || { printf '40'; return; }
+    # 列宽未知或过窄时用 40 列紧凑兜底，避免 PAM 登录在窄屏上直接折行。
+    (( 10#$digits >= 20 )) || digits=20
+    printf '%s' "$digits"
 }
 COLS=$(motd_columns)
 
