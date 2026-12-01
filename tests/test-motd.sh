@@ -265,16 +265,19 @@ raw_title=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
 [[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
 [[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
 pass "payload uses no background fill";
-bar_cells(){ local cells; cells=$(printf '%s' "$1" | sed 's/[^█━]//g' | LC_ALL=C wc -c); printf '%s' $((cells / 3)); }
+bar_chars(){ printf '%s' "$1" | sed 's/[^█━]//g'; }
+bar_cells(){ local cells; cells=$(bar_chars "$1" | LC_ALL=C wc -c); printf '%s' $((cells / 3)); }
 bar_filled(){ local cells; cells=$(printf '%s' "$1" | sed 's/[^█]//g' | LC_ALL=C wc -c); printf '%s' $((cells / 3)); }
 mem_line=$(printf '%s\n' "$payload_lines" | sed -n '8p');
 disk_line=$(printf '%s\n' "$payload_lines" | sed -n '9p');
 assert_eq 6 "$(bar_cells "$mem_line")" "memory bar has 6 cells";
 assert_eq 6 "$(bar_cells "$disk_line")" "disk bar has 6 cells";
-# 填充用块字符、轨道用重线，两者粗细可区分；每次运行都必须同时包含两种字符。
-[[ "$mem_line" == *'█'*'━'* ]] || fail "memory bar must mix block fill with heavy track";
-[[ "$disk_line" == *'█'*'━'* ]] || fail "disk bar must mix block fill with heavy track";
-[[ "$mem_line" != *'─'* && "$disk_line" != *'─'* ]] || fail "bars must not keep the thin track";
+# 实时宿主占用率不确定：0/6 与 6/6 都是合法端点，这里只验格数与字符集；
+# 精确填充与起止顺序放在下方稳定夹具（内存 50%、根盘 75%）及其他固定占用夹具里断言。
+for bar_line in "$mem_line" "$disk_line"; do
+    [[ "$(bar_chars "$bar_line")" =~ ^[█━]{6}$ ]] || fail "bar must be 6 cells from the heavy glyph pair";
+    [[ "$bar_line" != *'─'* ]] || fail "bar must not keep the thin track";
+done
 [[ "$mem_line" == *%*' '* ]] || fail "memory bar follows percent";
 [[ "$disk_line" == *%*' '* ]] || fail "disk bar follows percent";
 for plain_line in 4 5 6 7 10; do
@@ -437,10 +440,15 @@ colored_text=$(printf '%s' "$colored_out"|sed -E $'s/\033\[[0-9;]*m//g');
 # 只钉一个动态字段，确认两次运行确实读到了夹具而不是宿主实时值。
 [[ "$colored_text" == *'0.13 / 0.27 / 0.41'* ]] || fail "stable fixture inputs were not applied";
 [[ "$plain_out" == "$colored_text" ]] || fail "NO_COLOR text differs from colored text";
-# 稳定夹具：内存恰 50% → 3 格填充，根盘 75% → 5 格填充，验证粗细与填充比例。
+# 稳定夹具：内存恰 50% → 3 格填充，根盘 75% → 5 格填充。
+# 按精确字符断言填充段在前、轨道段在后，粗细与填充比例都不会被颜色或空白掩盖。
 stable_lines=$(printf '%s\n' "$plain_out" | sed '/^$/d');
-assert_eq 3 "$(bar_filled "$(printf '%s\n' "$stable_lines" | sed -n '8p')")" "stable fixture memory bar fills 3 of 6";
-assert_eq 5 "$(bar_filled "$(printf '%s\n' "$stable_lines" | sed -n '9p')")" "stable fixture disk bar fills 5 of 6";
+stable_mem=$(printf '%s\n' "$stable_lines" | sed -n '8p');
+stable_disk=$(printf '%s\n' "$stable_lines" | sed -n '9p');
+assert_eq '███━━━' "$(bar_chars "$stable_mem")" "stable fixture memory bar is 3 filled then 3 track";
+assert_eq '█████━' "$(bar_chars "$stable_disk")" "stable fixture disk bar is 5 filled then 1 track";
+assert_eq 3 "$(bar_filled "$stable_mem")" "stable fixture memory bar fills 3 of 6";
+assert_eq 5 "$(bar_filled "$stable_disk")" "stable fixture disk bar fills 5 of 6";
 pass "payload honours NO_COLOR without changing text"
 
 dumb_out=$(env TERM=dumb COLUMNS=80 bash "$TEST_DIR/t");
@@ -454,6 +462,23 @@ unset_term_out=$(env -u TERM COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture"
 unset_term_text=$(printf '%s' "$unset_term_out"|sed -E $'s/\033\[[0-9;]*m//g');
 [[ "$unset_term_text" == "$colored_text" ]] || fail "missing TERM text differs from coloured text";
 pass "payload keeps colour when TERM is absent"
+
+mkdir "$TEST_DIR/bin-df"
+cat >"$TEST_DIR/bin-df/df"<<'DF'
+#!/usr/bin/env bash
+case "$1" in
+    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' "/dev/vda1 100G ${DF_USED:-1G} 1G ${DF_PERCENT:-4}% /" ;;
+    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "/dev/vda1 104857600 1048576 103809024 ${DF_PERCENT:-4}% /" ;;
+esac
+DF
+chmod 0700 "$TEST_DIR/bin-df/df";
+stable_disk_chars(){ COLUMNS=80 PATH="$TEST_DIR/bin-df:$PATH" bash "$TEST_DIR/t" | sed -E $'s/\033\[[0-9;]*m//g' | sed -n '/根盘/p' | sed 's/[^█━]//g'; }
+# 4% → 0.24 格四舍五入为 0：合法空条，不得要求出现填充字符。
+assert_eq '━━━━━━' "$(DF_PERCENT=4 stable_disk_chars)" "disk bar at 4% is six empty heavy cells";
+# 0% 与 100% 是两端边界，填充格数与字符顺序都必须精确。
+assert_eq '━━━━━━' "$(DF_PERCENT=0 stable_disk_chars)" "disk bar at 0% is six empty heavy cells";
+assert_eq '██████' "$(DF_PERCENT=100 stable_disk_chars)" "disk bar at 100% is six filled block cells";
+pass "disk bar handles 0/4/100 percent endpoints with exact glyph order"
 
 mkdir "$TEST_DIR/bin-alert"
 cat >"$TEST_DIR/bin-alert/df"<<'DF'
