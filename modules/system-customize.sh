@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="0537c91cb69d1c3360f3302ee515528abf4ba014f018735a1dbebf6ecbcce836"
+readonly MOTD_PAYLOAD_SHA256="04152b5c08fd321c7d64046d82c3d1e8a90a287ace7a2ca505d0245b4de07ce1"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2170,24 +2170,33 @@ login_query() {
 }
 
 render_last_login() {
-    local user="${PAM_USER:-}" raw time host kind
-    raw=$(login_query "$user") || return 0
-    time=$(login_normalize_time "${raw%%[[:space:]]*}") || return 0
-    host="${raw#"${raw%%[[:space:]]*}"}"
-    host="${host#"${host%%[![:space:]]*}"}"
-    host="${host%"${host##*[![:space:]]}"}"
-    print_row 10 " ${LABEL}上次登录${FG_RESET} " "${TEXT}|${time}"
-    if is_ipv4_address "$host" || is_ipv6_address "$host"; then
-        kind=ip
-    elif is_hostname "$host"; then
-        kind=host
-    else
-        kind=""
+    local user="${PAM_USER:-}" raw time host kind rule width index
+    width=$(( COLS - 2 ))
+    (( width <= 38 )) || width=38
+    rule=""
+    for (( index = 0; index < width; index++ )); do rule+="━"; done
+    if raw=$(login_query "$user"); then
+        time=$(login_normalize_time "${raw%%[[:space:]]*}") || time=""
+        if [[ -n "$time" ]]; then
+            host="${raw#"${raw%%[[:space:]]*}"}"
+            host="${host#"${host%%[![:space:]]*}"}"
+            host="${host%"${host##*[![:space:]]}"}"
+            print_row 10 " ${LABEL}上次登录${FG_RESET} " "${TEXT}|${time}"
+            if is_ipv4_address "$host" || is_ipv6_address "$host"; then
+                kind=ip
+            elif is_hostname "$host"; then
+                kind=host
+            else
+                kind=""
+            fi
+            case "$kind" in
+                ip) print_row 10 " ${LABEL}来源 IP${FG_RESET}  " "${LOGIN_SOURCE}|${host}" ;;
+                host) print_row 10 " ${LABEL}来源${FG_RESET}     " "${LOGIN_SOURCE}|${host}" ;;
+            esac
+        fi
     fi
-    case "$kind" in
-        ip) print_row 10 " ${LABEL}来源 IP${FG_RESET}  " "${LOGIN_SOURCE}|${host}" ;;
-        host) print_row 10 " ${LABEL}来源${FG_RESET}     " "${LOGIN_SOURCE}|${host}" ;;
-    esac
+    # 仅 PAM 登录渲染路径：登录记录之后、shell 提示符之前的一条加粗分隔线。
+    printf '%s%s%s\n' "$TRACK" "$rule" "$RESET"
 }
 [[ -n "$hostname_value" ]] || hostname_value=$(uname -n)
 kernel=$(uname -r)
@@ -2307,23 +2316,22 @@ if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; th
     KERNEL=""; LOGIN_SOURCE=""
     SECTION=""; BOLD=""; UNBOLD=""; GREEN=""; YELLOW=""; RED=""
 else
-    # PAM 输出时拿不到终端主题提示，固定真彩色会在浅色主题上失去对比。
-    # 正文、标签和普通说明用默认前景（39），由终端主题决定明暗；
-    # 强调项只用基本 ANSI 主题索引（30-37），让客户端映射到自己的调色板。
+    # 主机名、系统版本和内核版本按定稿使用深浅终端共用的固定前景；
+    # 正文、标签和其他字段继续用默认前景（39）或基本 ANSI 主题索引，由客户端映射。
     RESET="${ESC}[0m"
     FG_RESET="${ESC}[39m"
     TEXT="${ESC}[39m"
     LABEL="${ESC}[39m"
     DIM="${ESC}[39m"
-    HOST="${ESC}[34m"
+    HOST="${ESC}[38;2;8;96;196m"
     RULE="${ESC}[39m"
-    SYSTEM="${ESC}[35m"
+    SYSTEM="${ESC}[38;2;179;38;117m"
     CPU="${ESC}[33m"
     ARCH="${ESC}[39m"
     UPTIME="${ESC}[39m"
     UPTIME_ACCENT="${ESC}[32m"
     LOAD="${ESC}[36m"
-    KERNEL="${ESC}[33m"
+    KERNEL="${ESC}[38;2;150;80;0m"
     LOGIN_SOURCE="${ESC}[35m"
     TRACK="${ESC}[39m"
     SECTION="${ESC}[39m"
@@ -2385,9 +2393,9 @@ make_bar() {
 
     for (( i = 0; i < BAR_CELLS; i++ )); do
         if (( i < filled )); then
-            bar+="${color}━"
+            bar+="${color}█"
         else
-            bar+="${TRACK}─"
+            bar+="${TRACK}━"
         fi
     done
     printf '%s' "$bar"
@@ -2559,11 +2567,11 @@ fi
 hero_width=$(( COLS - 2 ))
 (( hero_width <= 38 )) || hero_width=38
 hero_rule=""
-for (( hero_index = 0; hero_index < hero_width; hero_index++ )); do hero_rule+="─"; done
+for (( hero_index = 0; hero_index < hero_width; hero_index++ )); do hero_rule+="━"; done
 
 printf '\n'
-print_row 11 "${RULE}│${RESET} ${BOLD}${TEXT}欢迎登录 " "${HOST}|${hostname_value}"
-print_row 2 "${RULE}│${RESET} " "${DIM}|今天想做点什么？"
+print_row 11 "${RULE}┃${RESET} ${BOLD}${TEXT}欢迎登录 " "${HOST}|${hostname_value}"
+print_row 2 "${RULE}┃${RESET} " "${DIM}|今天想做点什么？"
 printf '%s%s%s\n' "$SECTION" "$hero_rule" "$RESET"
 print_row 7 " ${LABEL}系统${FG_RESET}  " "${SYSTEM}${BOLD}|${system_value}"
 print_row 7 " ${LABEL}运行${FG_RESET}  " "${uptime_segments[@]}"
