@@ -470,10 +470,28 @@ cat >"$TEST_DIR/bin-empty/hostname"<<'HOST'
 #!/usr/bin/env bash
 exit 1
 HOST
-chmod 0700 "$TEST_DIR/bin-empty/lscpu" "$TEST_DIR/bin-empty/hostname";
+# 只固定 uname -n 的回退值，其它 uname 参数仍交给系统，避免 CI 节点主机名长短影响断言。
+cat >"$TEST_DIR/bin-empty/uname"<<'UNAME'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -n ]]; then
+    printf '%s\n' 'motd-empty-host'
+    exit 0
+fi
+for candidate in /usr/bin/uname /bin/uname; do
+    [[ -x "$candidate" ]] && exec "$candidate" "$@"
+done
+exit 1
+UNAME
+chmod 0700 "$TEST_DIR/bin-empty/lscpu" "$TEST_DIR/bin-empty/hostname" "$TEST_DIR/bin-empty/uname";
+# lscpu/hostname 不可用时：主机回退 uname -n 且发行版仍在首行，CPU 走 /proc/cpuinfo 或架构回退仍有型号。
 empty_out=$(COLUMNS=80 PATH="$TEST_DIR/bin-empty:$PATH" bash "$TEST_DIR/t");
-empty_joined=$(join_text "$empty_out");
-[[ -n "$empty_joined" && "$empty_joined" == *"CPU"* && "$empty_joined" == *"系统"* ]] || fail "payload lost fields when lscpu and hostname are unavailable";
+empty_rows=$(printf '%s\n' "$empty_out" | trim_rows);
+empty_first=$(printf '%s\n' "$empty_rows" | sed -n 1p);
+[[ "$empty_first" == "motd-empty-host $expected_system"* ]] || fail "hostname/lscpu fallback must start with the uname -n host and the release: [$empty_first]";
+empty_cpu=$(printf '%s\n' "$empty_rows" | row CPU);
+[[ -n "$empty_cpu" && -n "${empty_cpu#CPU}" ]] || fail "payload lost the CPU row when lscpu is unavailable";
+empty_joined=$(printf '%s' "$empty_out" | join_text);
+[[ "$empty_joined" == *"负载"* && "$empty_joined" == *"内存"* && "$empty_joined" == *"根盘"* && "$empty_joined" == *"内核"* ]] || fail "payload lost resource rows when lscpu and hostname are unavailable";
 [[ "$empty_joined" != *"（）"* ]] || fail "payload printed empty parentheses";
 pass "payload falls back when CPU metadata and hostname are unavailable"
 (
