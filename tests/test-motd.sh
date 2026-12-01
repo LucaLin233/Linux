@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 04152b5c08fd321c7d64046d82c3d1e8a90a287ace7a2ca505d0245b4de07ce1 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 1e1a2987751cbaa3fca0697e20f5bb9c16dad13fb28a61bf1540807fc67ac2b8 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 # 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
 payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
 payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
@@ -409,6 +409,23 @@ physical_out=$(COLUMNS=32 PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_D
 [[ "$(join_text "$physical_out")" == *"96核192线程"* ]] || fail "physical core/thread label lost at 32 columns";
 [[ "$(join_text "$physical_out")" == *"usnc-prod-edge-node-hkg-01.internal.example.com"* ]] || fail "long hostname lost at 32 columns";
 pass "payload keeps physical core and thread semantics at 32 columns"
+
+# 真实 32 列 PTY 回归：没有 COLUMNS，payload 的 stdout 是终端。
+# 宽度必须在命令替换外判定，否则 motd_columns 在 $(...) 里只看到管道，
+# 会错误退回 40 列；旧版在这里输出 38 列，32 列终端会折行。
+# payload 自己的 stderr 在 script 子命令内重定向到文件；外层 2> 只抓 wrapper
+# 的 stderr。两者分开断言，确保只看 fd 1 的实现能通过、改用 fd 2 的变异会失败。
+pty_out="$TEST_DIR/pty-out" pty_child_err="$TEST_DIR/pty-child-err" pty_wrapper_err="$TEST_DIR/pty-wrapper-err"
+env -u COLUMNS TERM=xterm-256color script -qec "stty cols 32 rows 24; exec bash '$TEST_DIR/t' 2>'$pty_child_err'" /dev/null >"$pty_out" 2>"$pty_wrapper_err" || fail "32-column PTY run failed";
+[[ ! -s "$pty_child_err" ]] || fail "32-column PTY payload wrote to stderr: $(cat "$pty_child_err")";
+[[ ! -s "$pty_wrapper_err" ]] || fail "32-column PTY wrapper wrote to stderr: $(cat "$pty_wrapper_err")";
+pty_text=$(tr -d '\r' <"$pty_out");
+pty_width=$(widest_line "$pty_text");
+(( pty_width > 0 && pty_width <= 32 )) || fail "32-column PTY output is $pty_width columns wide";
+pty_joined=$(join_text "$pty_text");
+[[ "$pty_joined" == *"欢迎登录"* ]] || fail "32-column PTY lost the welcome line";
+[[ "$pty_joined" == *"CPU"* ]] || fail "32-column PTY lost the CPU line";
+pass "payload autodetects 32 columns from a real PTY without COLUMNS ($pty_width)"
 
 # NO_COLOR 断言必须比较同一份输入：运行时间、负载、内存和根盘每次都会变，
 # 直接对两次实时取样做整体字符串相等会随宿主波动误报。这里用一个最薄的包装脚本，
