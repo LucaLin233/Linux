@@ -24,7 +24,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="04152b5c08fd321c7d64046d82c3d1e8a90a287ace7a2ca505d0245b4de07ce1"
+readonly MOTD_PAYLOAD_SHA256="e2d54d505aa733acc768c2de5ae0b3261bf9388b19afc615206f960f33199af9"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2078,9 +2078,10 @@ motd_columns() {
     fi
     # 先去掉前导零再校验位数，避免超长数字进入 10# 运算后回绕；08 等写法按十进制处理。
     digits=${value#"${value%%[!0]*}"}
-    [[ "$digits" =~ ^[0-9]{1,4}$ ]] || { printf '40'; return; }
-    (( 10#$digits <= 1000 )) || { printf '40'; return; }
-    # 列宽未知或过窄时用 40 列紧凑兜底，避免 PAM 登录在窄屏上直接折行。
+    [[ "$digits" =~ ^[0-9]{1,4}$ ]] || { printf '46'; return; }
+    (( 10#$digits <= 1000 )) || { printf '46'; return; }
+    # SSH PAM/run-parts 没有客户端列宽：按 iPhone Termark 实测的 46 列兜底，
+    # 不假装收到了终端宽度；显式 COLUMNS 仍按调用方给出的列数排版。
     (( 10#$digits >= 20 )) || digits=20
     printf '%s' "$digits"
 }
@@ -2156,18 +2157,15 @@ login_query() {
 }
 
 render_last_login() {
-    local user="${PAM_USER:-}" raw time host kind rule width index
-    width=$(( COLS - 2 ))
-    (( width <= 38 )) || width=38
-    rule=""
-    for (( index = 0; index < width; index++ )); do rule+="━"; done
+    local user="${PAM_USER:-}" raw time host kind
     if raw=$(login_query "$user"); then
         time=$(login_normalize_time "${raw%%[[:space:]]*}") || time=""
         if [[ -n "$time" ]]; then
             host="${raw#"${raw%%[[:space:]]*}"}"
             host="${host#"${host%%[![:space:]]*}"}"
             host="${host%"${host##*[![:space:]]}"}"
-            print_row 10 " ${LABEL}上次登录${FG_RESET} " "${TEXT}|${time}"
+            # 两行共用 9 列标签宽度：上次登录(8)+1 空格；来源(4)+5 空格。
+            print_row 9 "${LABEL}上次登录${FG_RESET} " "${TEXT}|${time}"
             if is_ipv4_address "$host" || is_ipv6_address "$host"; then
                 kind=ip
             elif is_hostname "$host"; then
@@ -2176,13 +2174,11 @@ render_last_login() {
                 kind=""
             fi
             case "$kind" in
-                ip) print_row 10 " ${LABEL}来源 IP${FG_RESET}  " "${LOGIN_SOURCE}|${host}" ;;
-                host) print_row 10 " ${LABEL}来源${FG_RESET}     " "${LOGIN_SOURCE}|${host}" ;;
+                ip) print_row 9 "${LABEL}来源${FG_RESET}     " "${IP}|${host}" ;;
+                host) print_row 9 "${LABEL}来源${FG_RESET}     " "${TEXT}|${host}" ;;
             esac
         fi
     fi
-    # 仅 PAM 登录渲染路径：登录记录之后、shell 提示符之前的一条加粗分隔线。
-    printf '%s%s%s\n' "$TRACK" "$rule" "$RESET"
 }
 [[ -n "$hostname_value" ]] || hostname_value=$(uname -n)
 kernel=$(uname -r)
@@ -2297,94 +2293,35 @@ fi
 
 ESC=$'\033'
 if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; then
-    RESET=""; FG_RESET=""; TEXT=""; LABEL=""; DIM=""; HOST=""; RULE=""
-    SYSTEM=""; CPU=""; ARCH=""; UPTIME=""; UPTIME_ACCENT=""; LOAD=""; TRACK=""
-    KERNEL=""; LOGIN_SOURCE=""
-    SECTION=""; BOLD=""; UNBOLD=""; GREEN=""; YELLOW=""; RED=""
+    RESET=""; FG_RESET=""; TEXT=""; LABEL=""; HOST=""; IP=""; ACCENT=""; BAR=""
 else
-    # 主机名、系统版本和内核版本按定稿使用深浅终端共用的固定前景；
-    # 正文、标签和其他字段继续用默认前景（39）或基本 ANSI 主题索引，由客户端映射。
+    # 一套通用 ANSI：主机名 1;32、来源 IP 1;34、资源数字 1;36、已用条 36，其余默认前景 39。
+    # 不用 truecolor、固定 RGB 或亮色/暗色索引，颜色由用户终端的配色表解析。
     RESET="${ESC}[0m"
-    FG_RESET="${ESC}[39m"
+    FG_RESET="${ESC}[22;39m"
     TEXT="${ESC}[39m"
     LABEL="${ESC}[39m"
-    DIM="${ESC}[39m"
-    HOST="${ESC}[38;2;8;96;196m"
-    RULE="${ESC}[39m"
-    SYSTEM="${ESC}[38;2;179;38;117m"
-    CPU="${ESC}[33m"
-    ARCH="${ESC}[39m"
-    UPTIME="${ESC}[39m"
-    UPTIME_ACCENT="${ESC}[32m"
-    LOAD="${ESC}[36m"
-    KERNEL="${ESC}[38;2;150;80;0m"
-    LOGIN_SOURCE="${ESC}[35m"
-    TRACK="${ESC}[39m"
-    SECTION="${ESC}[39m"
-    BOLD="${ESC}[1m"
-    UNBOLD="${ESC}[22m"
-    GREEN="${ESC}[32m"
-    YELLOW="${ESC}[33m"
-    RED="${ESC}[31m"
+    HOST="${ESC}[1;32m"
+    IP="${ESC}[1;34m"
+    ACCENT="${ESC}[1;36m"
+    BAR="${ESC}[36m"
 fi
 
-# 运行时长：数字用强调色加粗，单位用默认前景且显式退出粗体，避免继承前缀的字重。
-uptime_segments=()
-for uptime_part in "${uptime_parts[@]}"; do
-    case "${uptime_part%%|*}" in
-        number) uptime_segments+=("${UPTIME_ACCENT}${BOLD}|${uptime_part#*|}") ;;
-        *) uptime_segments+=("${UNBOLD}${UPTIME}|${uptime_part#*|}") ;;
-    esac
-done
-unset uptime_part
-
+# 宽版 10 格、窄版 6 格；只用 ASCII，避免不同字体的块字符宽度差异。
+# 38 列是 10 格条加满容量值仍能单行放下的实测边界，36–37 列退回 6 格保持一字段一行。
 BAR_CELLS=6
-# 窄终端放不下占用条：先保证文字不折行，再考虑图形。
-(( COLS >= 40 )) || BAR_CELLS=0
+(( COLS >= 38 )) && BAR_CELLS=10
 
-pick_color() {
-    local percent="$1"
-    local type="$2"
-    local low
-    local high
-    local percent_int
-
-    case "$type" in
-        disk)
-            low=70
-            high=90
-            ;;
-        *)
-            low=50
-            high=80
-            ;;
-    esac
-
-    percent_int=$(awk -v value="$percent" 'BEGIN {printf "%d", int(value + 0.5)}')
-
-    if (( percent_int >= high )); then
-        printf '%s' "$RED"
-    elif (( percent_int >= low )); then
-        printf '%s' "$YELLOW"
-    else
-        printf '%s' "$GREEN"
-    fi
-}
-
+# 把条拆成已用（36）与未用（39）两段，供 print_row 作为普通文本段计数与折行。
 make_bar() {
     local filled="$1"
-    local color="$2"
     local i
-    local bar=""
 
+    BAR_FILLED=""
+    BAR_TRACK=""
     for (( i = 0; i < BAR_CELLS; i++ )); do
-        if (( i < filled )); then
-            bar+="${color}█"
-        else
-            bar+="${TRACK}━"
-        fi
+        if (( i < filled )); then BAR_FILLED+="="; else BAR_TRACK+="-"; fi
     done
-    printf '%s' "$bar"
 }
 
 bar_fill() {
@@ -2440,8 +2377,8 @@ utf8_cut() {
     UTF8_REST=${text:cut}
 }
 
-# 逐段输出一行：整行放得下时与宽屏逐字节一致；否则按段换行，续行与正文对齐。
-# 超长段按完整字符切分（UTF-8 安全），不会切出半个中文或半个转义外的无效字节。
+# 逐段输出一行：整行放得下时顺序拼出；否则只在段边界折行，续行与正文对齐。
+# 只有单段宽于整行时才按完整字符切分，保证 IP 等可识别字段不会被腰斩。
 print_row() {
     local prefix_width="$1" prefix="$2"
     shift 2
@@ -2460,50 +2397,52 @@ print_row() {
     indent=$(printf '%*s' "$prefix_width" '')
     for segment in "$@"; do
         width=$(text_width "${segment#*|}")
-        if (( line > prefix_width && line + width > COLS )); then
-            printf '\n%s' "$indent"
-            line=$prefix_width
-        fi
         cut=${segment#*|}
-        while [[ -n "$cut" ]] && (( line + $(text_width "$cut") > COLS )); do
-            available=$(( COLS - line ))
-            if (( available < 1 )); then
+        if (( line + width > COLS )); then
+            if (( prefix_width + width <= COLS )); then
+                # 段本身放得下一整行：整段换行，不切断。
                 printf '\n%s' "$indent"
                 line=$prefix_width
-                available=$(( COLS - prefix_width ))
+            else
+                # 单段比整行还宽：按完整字符切分，续行与正文对齐。
+                while [[ -n "$cut" ]] && (( line + $(text_width "$cut") > COLS )); do
+                    available=$(( COLS - line ))
+                    if (( available < 1 )); then
+                        printf '\n%s' "$indent"
+                        line=$prefix_width
+                        available=$(( COLS - prefix_width ))
+                    fi
+                    utf8_cut "$cut" "$available"
+                    if [[ -z "$UTF8_HEAD" ]]; then
+                        printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
+                        cut=""
+                        break
+                    fi
+                    printf '%s%s%s' "${segment%%|*}" "$UTF8_HEAD" "$FG_RESET"
+                    cut=$UTF8_REST
+                    printf '\n%s' "$indent"
+                    line=$prefix_width
+                done
+                if [[ -n "$cut" ]]; then
+                    printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
+                    line=$(( line + $(text_width "$cut") ))
+                fi
+                continue
             fi
-            utf8_cut "$cut" "$available"
-            if [[ -z "$UTF8_HEAD" ]]; then
-                # 单字符就超过一行：整体输出，交给终端软换行，绝不切碎字符。
-                printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
-                line=$(( line + $(text_width "$cut") ))
-                cut=""
-                break
-            fi
-            printf '%s%s%s' "${segment%%|*}" "$UTF8_HEAD" "$FG_RESET"
-            cut=$UTF8_REST
-            line=$(( line + $(text_width "$UTF8_HEAD") ))
-            if [[ -n "$cut" ]]; then
-                printf '\n%s' "$indent"
-                line=$prefix_width
-            fi
-        done
-        if [[ -z "$cut" ]]; then
-            continue
         fi
         printf '%s%s%s' "${segment%%|*}" "$cut" "$FG_RESET"
-        line=$(( line + $(text_width "$cut") ))
+        line=$(( line + width ))
     done
     printf '%s\n' "$RESET"
 }
 
-# --last-login 只输出登录历史行，欢迎面板仍由 run-parts 无参模式生成并写入 /run/motd.dynamic。
+# --last-login 只输出底部两行登录历史；欢迎面板仍由 run-parts 无参模式生成。
 if [[ "$motd_mode" == "--last-login" ]]; then
     render_last_login
     exit 0
 fi
 
-load_average=$(awk '{printf "%.2f / %.2f / %.2f", $1, $2, $3}' /proc/loadavg 2>/dev/null)
+load_average=$(awk '{printf "%.2f/%.2f/%.2f", $1, $2, $3}' /proc/loadavg 2>/dev/null)
 [[ -n "$load_average" ]] || load_average=-
 
 memory_raw=$(awk '
@@ -2517,55 +2456,78 @@ memory_raw=$(awk '
 ' /proc/meminfo 2>/dev/null)
 
 if [[ -n "$memory_raw" ]]; then
-    memory_used="${memory_raw%%|*}G"
+    memory_used="${memory_raw%%|*}"
     memory_rest="${memory_raw#*|}"
-    memory_total="${memory_rest%%|*}G"
+    memory_total="${memory_rest%%|*}"
     memory_percent="${memory_raw##*|}"
-    memory_color=$(pick_color "$memory_percent" "memory")
-    if (( BAR_CELLS > 0 )); then
-        memory_bar=$(make_bar "$(bar_fill "$memory_percent")" "$memory_color")
-        printf -v memory_capacity '%-13s ' "${memory_used} / ${memory_total}"
-        printf -v memory_percent_text '%5s' "${memory_percent}%"
-        memory_segments=("${TEXT}|${memory_capacity}" "${memory_color}|${memory_percent_text}" "${RESET}| " "${RESET}|${memory_bar}")
+    printf -v memory_percent_text '%5s' "${memory_percent}%"
+    make_bar "$(bar_fill "$memory_percent")"
+    if (( BAR_CELLS > 6 )); then
+        memory_capacity="${memory_used}G/${memory_total}G"
+        # 10 格宽版：条与百分比之间留一个空格，容量再空两格。
+        memory_close="] "
+        memory_gap="  "
     else
-        memory_segments=("${TEXT}|${memory_used} / ${memory_total}" "${memory_color}| ${memory_percent}%")
+        # 窄版同单位只留分母单位，省下的列位给条与百分比。
+        memory_capacity="${memory_used}/${memory_total}G"
+        memory_close="]"
+        memory_gap=" "
     fi
+    memory_segments=("${TEXT}|[" "${BAR}|${BAR_FILLED}" "${TEXT}|${BAR_TRACK}${memory_close}" "${ACCENT}|${memory_percent_text}" "${ACCENT}|${memory_gap}${memory_capacity}")
 else
     memory_segments=("${TEXT}|-")
 fi
 
 disk_percent=$(df -P / 2>/dev/null | awk 'NR == 2 {gsub(/%/, "", $5); print $5}')
 if [[ "$disk_percent" =~ ^[0-9]+$ ]]; then
-    disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s / %s", $3, $2}')
-    disk_color=$(pick_color "$disk_percent" "disk")
-    if (( BAR_CELLS > 0 )); then
-        disk_bar=$(make_bar "$(bar_fill "$disk_percent")" "$disk_color")
-        printf -v disk_capacity '%-13s ' "$disk_usage"
-        printf -v disk_percent_text '%5s' "${disk_percent}%"
-        disk_segments=("${TEXT}|${disk_capacity}" "${disk_color}|${disk_percent_text}" "${RESET}| " "${RESET}|${disk_bar}")
-    else
-        disk_segments=("${TEXT}|${disk_usage}" "${disk_color}| ${disk_percent}%")
-    fi
+    disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s/%s", $3, $2}')
+    printf -v disk_percent_text '%5s' "${disk_percent}%"
+    make_bar "$(bar_fill "$disk_percent")"
+    if (( BAR_CELLS > 6 )); then disk_close="] "; disk_gap="  "; else disk_close="]"; disk_gap=" "; fi
+    disk_segments=("${TEXT}|[" "${BAR}|${BAR_FILLED}" "${TEXT}|${BAR_TRACK}${disk_close}" "${ACCENT}|${disk_percent_text}" "${ACCENT}|${disk_gap}${disk_usage}")
 else
     disk_segments=("${TEXT}|-")
 fi
 
-hero_width=$(( COLS - 2 ))
-(( hero_width <= 38 )) || hero_width=38
-hero_rule=""
-for (( hero_index = 0; hero_index < hero_width; hero_index++ )); do hero_rule+="━"; done
+# 运行时长：数字用资源强调色，单位用默认前景，显式退出粗体。
+uptime_segments=()
+for uptime_part in "${uptime_parts[@]}"; do
+    case "${uptime_part%%|*}" in
+        number) uptime_segments+=("${ACCENT}|${uptime_part#*|}") ;;
+        *) uptime_segments+=("${TEXT}|${uptime_part#*|}") ;;
+    esac
+done
+unset uptime_part
 
+# 标签列固定 7 列宽（中文 4 字 +3、CPU+4、已运行+1），值从第 8 列起，不留行首空格。
+# 7 列时 32 列终端里内存/根盘/负载仍能各占一行，只有超长型号在字段边界折开。
+uptime_plain=""
+for uptime_part in "${uptime_segments[@]}"; do uptime_plain+="${uptime_part#*|}"; done
+unset uptime_part
 printf '\n'
-print_row 11 "${RULE}┃${RESET} ${BOLD}${TEXT}欢迎登录 " "${HOST}|${hostname_value}"
-print_row 2 "${RULE}┃${RESET} " "${DIM}|今天想做点什么？"
-printf '%s%s%s\n' "$SECTION" "$hero_rule" "$RESET"
-print_row 7 " ${LABEL}系统${FG_RESET}  " "${SYSTEM}${BOLD}|${system_value}"
-print_row 7 " ${LABEL}运行${FG_RESET}  " "${uptime_segments[@]}"
-print_row 7 " ${LABEL}CPU${FG_RESET}   " "${CPU}|${cpu_model}" "${TEXT}|${cpu_count_text}"
-print_row 7 " ${LABEL}负载${FG_RESET}  " "${LOAD}|${load_average}"
-print_row 7 " ${LABEL}内存${FG_RESET}  " "${memory_segments[@]}"
-print_row 7 " ${LABEL}根盘${FG_RESET}  " "${disk_segments[@]}"
-print_row 7 " ${LABEL}内核${FG_RESET}  " "${KERNEL}${BOLD}|${kernel}" "${UNBOLD}${ARCH}|（${architecture}）"
+if (( $(text_width "${hostname_value} ${system_value}") + 2 + 7 + $(text_width "$uptime_plain") <= COLS )); then
+    print_row 0 "" "${HOST}|${hostname_value}" "${TEXT}| ${system_value}" "${TEXT}|  " "${LABEL}|已运行 " "${uptime_segments[@]}"
+else
+    print_row 0 "" "${HOST}|${hostname_value}" "${TEXT}| ${system_value}"
+    print_row 7 "${LABEL}已运行${FG_RESET} " "${uptime_segments[@]}"
+fi
+print_row 7 "${LABEL}负载${FG_RESET}   " "${TEXT}|1/5/15分 " "${ACCENT}|${load_average}"
+print_row 7 "${LABEL}内存${FG_RESET}   " "${memory_segments[@]}"
+print_row 7 "${LABEL}根盘${FG_RESET}   " "${disk_segments[@]}"
+# CPU 数量放型号之前（虚拟/物理语义由 cpu_count_text 决定），没数量时不补空格。
+if [[ -n "$cpu_count_text" ]]; then
+    cpu_segments=("${TEXT}|${cpu_count_text}" "${TEXT}| ${cpu_model}")
+else
+    cpu_segments=("${TEXT}|${cpu_model}")
+fi
+print_row 7 "${LABEL}CPU${FG_RESET}    " "${cpu_segments[@]}"
+# 内核与架构同行时留一个字段间空格；窄版折行时不带这个空格，避免多占一列。
+if (( 7 + $(text_width "$kernel") + 1 + $(text_width "（${architecture}）") <= COLS )); then
+    print_row 7 "${LABEL}内核${FG_RESET}   " "${TEXT}|${kernel}" "${TEXT}| （${architecture}）"
+else
+    print_row 7 "${LABEL}内核${FG_RESET}   " "${TEXT}|${kernel}" "${TEXT}|（${architecture}）"
+fi
+
 SCRIPT
 }
 

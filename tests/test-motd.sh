@@ -251,171 +251,15 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 04152b5c08fd321c7d64046d82c3d1e8a90a287ace7a2ca505d0245b4de07ce1 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
-# 固定版式断言按显式 80 列跑，避免宿主长主机名/云内核在 40 列兜底里自然折行后误失败。
-payload_output=$(COLUMNS=80 bash "$TEST_DIR/t" | sed -E $'s/\033\\[[0-9;]*m//g' | sed 's/[[:space:]]*$//');
-payload_lines=$(printf '%s\n' "$payload_output" | sed '/^$/d');
-assert_eq "┃ 欢迎登录 $(hostname)" "$(printf '%s\n' "$payload_lines" | sed -n '1p')" "payload welcome line";
-assert_eq '┃ 今天想做点什么？' "$(printf '%s\n' "$payload_lines" | sed -n '2p')" "payload prompt line";
-assert_eq "$(printf '━%.0s' {1..38})" "$(printf '%s\n' "$payload_lines" | sed -n '3p')" "payload hero divider";
-assert_eq '系统,运行,CPU,负载,内存,根盘,内核' "$(printf '%s\n' "$payload_lines" | sed -n '4,10p' | awk '{printf "%s%s", sep, $1; sep=","}')" "payload info order";
-assert_eq 10 "$(printf '%s\n' "$payload_lines" | wc -l)" "payload panel line count";
-! COLUMNS=80 bash "$TEST_DIR/t" | grep -qF $'\033[48;' || fail "payload must not paint a background";
-raw_title=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '1p');
-[[ "$raw_title" == *$'\033[0m' ]] || fail "payload title must end with a full reset";
-[[ "$raw_title" != *$'\033[39m' ]] || fail "payload title must not end with foreground-only reset";
-pass "payload uses no background fill";
-# 进度条位于百分号后的一段空白之后；用字面量与 Bash 参数扩展取条，
-# 不用 sed/[[ =~ ]] 的 Unicode 字符类——C locale 下它们按字节处理会错判。
-bar_text(){ local rest; [[ "$1" == *%* ]] || return 0; rest=${1##*%}; rest=${rest#"${rest%%[! ]*}"}; printf '%s' "$rest"; }
-bar_bytes(){ printf '%s' "$1" | LC_ALL=C wc -c; }
-bar_cells(){ local bar n; bar=$(bar_text "$1"); n=$(bar_bytes "$bar"); printf '%s' $((n / 3)); }
-bar_filled(){ local bar n track; bar=$(bar_text "$1"); n=$(bar_bytes "$bar"); track=$(bar_bytes "${bar//█/}"); printf '%s' $(((n - track) / 3)); }
-bar_valid(){ local bar rest; bar=$(bar_text "$1"); rest=${bar//█/}; rest=${rest//━/}; [[ -z "$rest" ]] && (( $(bar_bytes "$bar") % 3 == 0 )); }
-mem_line=$(printf '%s\n' "$payload_lines" | sed -n '8p');
-disk_line=$(printf '%s\n' "$payload_lines" | sed -n '9p');
-assert_eq 6 "$(bar_cells "$mem_line")" "memory bar has 6 cells";
-assert_eq 6 "$(bar_cells "$disk_line")" "disk bar has 6 cells";
-# 实时宿主占用率不确定：0/6 与 6/6 都是合法端点，这里只验格数与字符集；
-# 精确填充与起止顺序放在下方稳定夹具（内存 50%、根盘 75%）及其他固定占用夹具里断言。
-for bar_line in "$mem_line" "$disk_line"; do
-    bar_valid "$bar_line" || fail "bar must contain only the block/heavy glyphs";
-    [[ "$bar_line" != *'─'* ]] || fail "bar must not keep the thin track";
-done
-[[ "$mem_line" == *%*' '* ]] || fail "memory bar follows percent";
-[[ "$disk_line" == *%*' '* ]] || fail "disk bar follows percent";
-for plain_line in 4 5 6 7 10; do
-    assert_eq 0 "$(bar_cells "$(printf '%s\n' "$payload_lines" | sed -n "${plain_line}p")")" "no bar on line $plain_line";
-done
-! printf '%s\n' "$payload_lines" | sed -n '4p' | grep -q '●' || fail "system line must not keep the green dot";
-assert_eq " 内核  $(uname -r)（$(uname -m)）" "$(printf '%s\n' "$payload_lines" | sed -n '10p')" "payload kernel arch";
-pass "payload bars limited to memory and root disk";
-# 定稿配色：主机名/系统版本/内核版本用深浅终端共用的三条固定 RGB，其余字段
-# 继续用默认前景（39）或基本 ANSI 主题索引，由客户端主题决定明暗。
-theme_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d');
-# 用计数断言而不是 `grep -q` 管道：`-q` 提前关闭管道可能触发 SIGPIPE，让禁用项静默通过。
-assert_eq 3 "$(printf '%s\n' "$theme_raw" | grep -oF $'\033[38;2;' | wc -l || true)" "only the three pinned fields may use fixed RGB";
-assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[(9[0-7]|10[0-7])m' || true)" "payload must not use bright colour indices";
-assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[38;5;' || true)" "payload must not use 256-colour foregrounds";
-hero_raw=$(printf '%s\n' "$theme_raw" | sed -n '1p');
-[[ "$hero_raw" == *$'\033[38;2;8;96;196m'*"$(hostname)"* ]] || fail "hostname must use the shared fixed #0860C4";
-[[ "$hero_raw" == *$'\033[39m欢迎登录 '* ]] || fail "welcome text must inherit the default foreground";
-system_raw=$(printf '%s\n' "$theme_raw" | sed -n '4p');
-[[ "$system_raw" == *$'\033[38;2;179;38;117m'*$'\033[1m'* ]] || fail "system version must be bold fixed #B32675";
-[[ "$system_raw" != *'●'* ]] || fail "system line must not carry the status dot";
-[[ "$system_raw" == *$'\033[39m系统'* ]] || fail "labels must inherit the default foreground";
-load_raw=$(printf '%s\n' "$theme_raw" | sed -n '7p');
-[[ "$load_raw" == *$'\033[36m'* ]] || fail "load must keep theme cyan";
-kernel_raw_check=$(printf '%s\n' "$theme_raw" | sed -n '10p');
-[[ "$kernel_raw_check" == *$'\033[38;2;150;80;0m'*$'\033[1m'*"$(uname -r)"* ]] || fail "kernel must be bold fixed #965000";
-[[ "$kernel_raw_check" == *$'\033[22m'*$'\033[39m（'* ]] || fail "architecture must inherit the default foreground and leave the bold run";
-hero_rule_raw=$(printf '%s\n' "$theme_raw" | sed -n '3p');
-[[ "$hero_rule_raw" == $'\033[39m'* ]] || fail "hero divider must inherit the default foreground";
-grep -qF 'GREEN="${ESC}[32m"' "$TEST_DIR/t" || fail "healthy memory/disk colour must use theme green";
-grep -qF 'TRACK="${ESC}[39m"' "$TEST_DIR/t" || fail "progress track must inherit the default foreground";
-pass "payload pins only hostname, system and kernel to the shared fixed colours"
-mkdir "$TEST_DIR/bin-accent"
-cat >"$TEST_DIR/bin-accent/motd-fixture"<<'FIXTURE'
-#!/usr/bin/env bash
-awk() {
-    if [[ "${!#}" == /proc/uptime ]]; then
-        printf '%s\n' '90061.00 0.00 0.00' | command awk "${@:1:$#-1}"
-    else
-        command awk "$@"
-    fi
-}
-. "$1" ""
-FIXTURE
-chmod 0700 "$TEST_DIR/bin-accent/motd-fixture";
-uptime_out=$(COLUMNS=80 bash "$TEST_DIR/bin-accent/motd-fixture" "$TEST_DIR/t");
-uptime_raw=$(printf '%s\n' "$uptime_out" | sed '/^$/d' | sed -n '5p');
-payload_lines_stable=$(printf '%s\n' "$uptime_out" | sed -E $'s/\033\[[0-9;]*m//g' | sed 's/[[:space:]]*$//' | sed '/^$/d');
-[[ "$uptime_raw" == *$'\033[32m'*$'\033[1m1'* ]] || fail "uptime numbers must be bold theme green";
-[[ "$uptime_raw" == *$'\033[22m'*$'\033[39m 天'* ]] || fail "uptime units must leave bold and inherit the default foreground";
-assert_eq ' 运行  1 天 1 小时' "$(printf '%s\n' "$payload_lines_stable" | sed -n '5p')" "uptime text stays byte-identical";
-pass "payload accent-colours uptime numbers only"
-mkdir "$TEST_DIR/bin-vm" "$TEST_DIR/bin-physical"
-cat >"$TEST_DIR/bin-vm/lscpu"<<'LSCPU'
-#!/usr/bin/env bash
-printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  8' 'Thread(s) per core:  1' 'Core(s) per socket:  8' 'Socket(s):  1' 'Hypervisor vendor:  KVM'
-LSCPU
-cat >"$TEST_DIR/bin-physical/lscpu"<<'LSCPU'
-#!/usr/bin/env bash
-printf '%s\n' 'Model name:  Example EPYC' 'CPU(s):  32' 'Thread(s) per core:  2' 'Core(s) per socket:  8' 'Socket(s):  2'
-LSCPU
-chmod 0700 "$TEST_DIR/bin-vm/lscpu" "$TEST_DIR/bin-physical/lscpu";
-cpu_line(){ COLUMNS=80 PATH="$1:$PATH" bash "$TEST_DIR/t"|sed -E $'s/\033\\[[0-9;]*m//g'|sed 's/[[:space:]]*$//'|sed '/^$/d'|sed -n '6p'; }
-assert_eq ' CPU   Example EPYC（8 vCPU）' "$(cpu_line "$TEST_DIR/bin-vm")" "payload vm cpu label";
-assert_eq ' CPU   Example EPYC（16 核 32 线程）' "$(cpu_line "$TEST_DIR/bin-physical")" "payload physical cpu label";
-cpu_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-vm:$PATH" bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '6p');
-[[ "$cpu_raw" == *$'\033[33mExample EPYC'* ]] || fail "cpu model must use theme yellow";
-[[ "$cpu_raw" == *$'\033[39m（8 vCPU）'* ]] || fail "cpu count must inherit the default foreground";
-kernel_raw=$(COLUMNS=80 bash "$TEST_DIR/t" | sed '/^$/d' | sed -n '10p');
-[[ "$kernel_raw" == *$'\033[39m（'* ]] || fail "architecture must inherit the default foreground";
-pass "payload cpu and architecture colors"
+assert_eq e2d54d505aa733acc768c2de5ae0b3261bf9388b19afc615206f960f33199af9 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 
-# 独立宽度判据：直接用 coreutils 在 UTF-8 locale 下的 wc -L 计算显示列宽，
-# 不复刻载荷内部基于 LC_ALL=C 字节的算法，避免同一缺陷两边一起错。
-widest_line(){
-    local out="$1" line max=0 w;
-    while IFS= read -r line; do
-        line=$(printf '%s' "$line"|sed -E $'s/\033\[[0-9;]*m//g');
-        w=$(printf '%s\n' "$line"|LC_ALL=C.UTF-8 wc -L);
-        w=${w//[[:space:]]/};
-        [[ -n "$w" ]] || w=0;
-        ((w>max))&&max=$w;
-    done < <(printf '%s\n' "$out");
-    printf '%s' "$max";
-}
-join_text(){ printf '%s' "$1"|sed -E $'s/\033\\[[0-9;]*m//g'|tr -d '[:space:]'; }
-
-mkdir "$TEST_DIR/bin-narrow"
-cat >"$TEST_DIR/bin-narrow/hostname"<<'HOST'
-#!/usr/bin/env bash
-printf '%s\n' 'hkpkb-edge-node-singapore-01.internal.example.net'
-HOST
-cat >"$TEST_DIR/bin-narrow/lscpu"<<'LSCPU'
-#!/usr/bin/env bash
-printf '%s\n' 'Model name:  AMD EPYC 9654 96-Core Processor' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1' 'Hypervisor vendor:  KVM'
-LSCPU
-chmod 0700 "$TEST_DIR/bin-narrow/hostname" "$TEST_DIR/bin-narrow/lscpu"
-
-for cols in 32 40 80; do
-    narrow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-narrow:$PATH" bash "$TEST_DIR/t");
-    width=$(widest_line "$narrow_out");
-    (( width <= cols )) || fail "payload line exceeds $cols columns: $width";
-    pass "payload fits $cols columns with long hostname and CPU model";
-    joined=$(join_text "$narrow_out");
-    [[ "$joined" == *"hkpkb-edge-node-singapore-01.internal.example.net"* ]] || fail "long hostname lost at $cols columns";
-    [[ "$joined" == *"192vCPU"* ]] || fail "virtual cpu count lost at $cols columns";
-    [[ "$joined" == *"欢迎登录"* ]] || fail "welcome text lost at $cols columns";
-    [[ "$joined" == *"今天想做点什么？"* ]] || fail "welcome prompt lost at $cols columns";
-    pass "payload keeps every field at $cols columns";
-done
-
-# 物理机夹具：lscpu 明确给出自洽拓扑且无 Hypervisor vendor，
-# 断言只依赖这份模拟输出，不受宿主 /proc/cpuinfo 的虚拟化标记影响。
-mkdir "$TEST_DIR/bin-physical-wide"
-cat >"$TEST_DIR/bin-physical-wide/hostname"<<'HOST'
-#!/usr/bin/env bash
-printf '%s\n' 'usnc-prod-edge-node-hkg-01.internal.example.com'
-HOST
-cat >"$TEST_DIR/bin-physical-wide/lscpu"<<'LSCPU'
-#!/usr/bin/env bash
-printf '%s\n' 'Model name:  Intel(R) Xeon(R) Platinum 8488C' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1'
-LSCPU
-chmod 0700 "$TEST_DIR/bin-physical-wide/hostname" "$TEST_DIR/bin-physical-wide/lscpu";
-physical_out=$(COLUMNS=32 PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t");
-[[ "$(join_text "$physical_out")" == *"96核192线程"* ]] || fail "physical core/thread label lost at 32 columns";
-[[ "$(join_text "$physical_out")" == *"usnc-prod-edge-node-hkg-01.internal.example.com"* ]] || fail "long hostname lost at 32 columns";
-pass "payload keeps physical core and thread semantics at 32 columns"
-
-# NO_COLOR 断言必须比较同一份输入：运行时间、负载、内存和根盘每次都会变，
-# 直接对两次实时取样做整体字符串相等会随宿主波动误报。这里用一个最薄的包装脚本，
-# 只把 /proc/uptime、/proc/loadavg、/proc/meminfo 和 df 换成固定值，其余命令照常，
-# 再让带色与无色两次运行读同一夹具。断言仍是去除 ANSI 后的整体逐字节相等，
-# 文字、列对齐和执行顺序的任何回归都会命中。
+# 版式断言统一用稳定夹具：固定 uptime/负载/内存/根盘，避免宿主实时值改变断行位置。
+rm -rf "$TEST_DIR/bin-stable"
 mkdir "$TEST_DIR/bin-stable"
+cat >"$TEST_DIR/bin-stable/hostname"<<'HOST'
+#!/usr/bin/env bash
+printf '%s\n' 'motd-stable-host'
+HOST
 cat >"$TEST_DIR/bin-stable/motd-fixture"<<'FIXTURE'
 #!/usr/bin/env bash
 awk() {
@@ -435,88 +279,124 @@ df() {
 }
 . "$1" ""
 FIXTURE
-chmod 0700 "$TEST_DIR/bin-stable/motd-fixture";
-plain_out=$(env NO_COLOR=1 COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
-colored_out=$(COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
-colored_text=$(printf '%s' "$colored_out"|sed -E $'s/\033\[[0-9;]*m//g');
-[[ "$plain_out" != *$'\033'* ]] || fail "NO_COLOR output still contains escape sequences";
-[[ "$colored_out" == *$'\033'* ]] || fail "colored run lost escape sequences";
-# 只钉一个动态字段，确认两次运行确实读到了夹具而不是宿主实时值。
-[[ "$colored_text" == *'0.13 / 0.27 / 0.41'* ]] || fail "stable fixture inputs were not applied";
-[[ "$plain_out" == "$colored_text" ]] || fail "NO_COLOR text differs from colored text";
-# 稳定夹具：内存恰 50% → 3 格填充，根盘 75% → 5 格填充。
-# 按精确字符断言填充段在前、轨道段在后，粗细与填充比例都不会被颜色或空白掩盖。
-stable_lines=$(printf '%s\n' "$plain_out" | sed '/^$/d');
-stable_mem=$(printf '%s\n' "$stable_lines" | sed -n '8p');
-stable_disk=$(printf '%s\n' "$stable_lines" | sed -n '9p');
-assert_eq '███━━━' "$(bar_text "$stable_mem")" "stable fixture memory bar is 3 filled then 3 track";
-assert_eq '█████━' "$(bar_text "$stable_disk")" "stable fixture disk bar is 5 filled then 1 track";
-assert_eq 3 "$(bar_filled "$stable_mem")" "stable fixture memory bar fills 3 of 6";
-assert_eq 5 "$(bar_filled "$stable_disk")" "stable fixture disk bar fills 5 of 6";
-pass "payload honours NO_COLOR without changing text"
+chmod 0700 "$TEST_DIR/bin-stable/hostname" "$TEST_DIR/bin-stable/motd-fixture"
+expected_host=motd-stable-host
+strip_ansi(){ sed -E $'s/\033\\[[0-9;]*m//g'; }
+trim_rows(){ strip_ansi | sed 's/[[:space:]]*$//' | sed '/^$/d'; }
+row(){ trim_rows | grep -m1 -- "^$1"; }
+bar_text(){
+    local text="$1"
+    [[ "$text" == *'['*']'* ]] || { printf ''; return 0; }
+    text=${text#*[}
+    printf '%s' "${text%%]*}"
+}
+run_stable(){ COLUMNS="$1" TERM=xterm-256color PATH="$TEST_DIR/bin-stable:$PATH" bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t"; }
 
-dumb_out=$(env TERM=dumb COLUMNS=80 bash "$TEST_DIR/t");
-[[ "$dumb_out" != *$'\033'* ]] || fail "dumb terminal still receives colour";
-pass "payload skips colour on dumb terminals"
+# 宽版（显式 80 列）：主机+系统+已运行同一行，五个资源标签各一行，10 格 ASCII 条。
+wide_plain=$(run_stable 80 | trim_rows)
+expected_system=$(awk -F= '/^NAME=/{n=$2; gsub(/^"|"$/, "", n)} /^VERSION_ID=/{v=$2; gsub(/^"|"$/, "", v)} END{sub(/ GNU\/Linux$/, "", n); printf "%s %s", n, v}' /etc/os-release)
+[[ "$(printf '%s\n' "$wide_plain" | sed -n 1p)" == "$expected_host $expected_system"* ]] || fail "wide layout must start with host and system"
+[[ "$(printf '%s\n' "$wide_plain" | sed -n 1p)" == *' 已运行 1 天'* ]] || fail "wide layout keeps uptime on the host row"
+assert_eq '负载,内存,根盘,CPU,内核' "$(printf '%s\n' "$wide_plain" | sed -n '2,6p' | awk '{printf "%s%s", sep, $1; sep=","}')" "wide layout keeps the agreed resource order"
+assert_eq 6 "$(printf '%s\n' "$wide_plain" | wc -l)" "wide layout keeps one row per resource"
+assert_eq '=====-----' "$(bar_text "$(printf '%s\n' "$wide_plain" | row 内存)")" "wide memory bar is ten ASCII cells, 50% filled"
+assert_eq '========--' "$(bar_text "$(printf '%s\n' "$wide_plain" | row 根盘)")" "wide disk bar is ten ASCII cells, 75% filled"
+[[ "$(printf '%s\n' "$wide_plain" | row 内存)" == *'50.0%  15.6G/31.2G'* ]] || fail "wide memory row keeps both G units"
+[[ "$(printf '%s\n' "$wide_plain" | row 根盘)" == *'75%  75G/100G'* ]] || fail "wide disk row keeps both units"
+pass "payload renders host/system/uptime and five resource rows with 10 cell ASCII bars"
 
-# 干净 Bash 没有收到 TERM 时会自建一个未导出的 TERM=dumb；那只是本地占位，
-# 不是调用方的无色请求，必须照常输出 ANSI。只有显式传入（导出）的 TERM=dumb 才无色。
-unset_term_out=$(env -u TERM COLUMNS=80 bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t");
-[[ "$unset_term_out" == *$'\033'* ]] || fail "missing TERM lost colour";
-unset_term_text=$(printf '%s' "$unset_term_out"|sed -E $'s/\033\[[0-9;]*m//g');
-[[ "$unset_term_text" == "$colored_text" ]] || fail "missing TERM text differs from coloured text";
-pass "payload keeps colour when TERM is absent"
+# 窄版（32 列）：已运行独立一行，6 格 ASCII 条，容量合并同单位 G。
+narrow_plain=$(run_stable 32 | trim_rows)
+assert_eq '已运行' "$(printf '%s\n' "$narrow_plain" | sed -n 2p | awk '{print $1}')" "narrow layout gives uptime its own row"
+assert_eq '===---' "$(bar_text "$(printf '%s\n' "$narrow_plain" | row 内存)")" "narrow memory bar is six ASCII cells, 50% filled"
+assert_eq '=====-' "$(bar_text "$(printf '%s\n' "$narrow_plain" | row 根盘)")" "narrow disk bar is six ASCII cells, 75% filled"
+[[ "$(printf '%s\n' "$narrow_plain" | row 内存)" == *'50.0% 15.6/31.2G'* ]] || fail "narrow memory row merges the shared G unit on one line"
+[[ "$(printf '%s\n' "$narrow_plain" | row 根盘)" == *'75% 75G/100G'* ]] || fail "narrow disk row keeps capacity on one line"
+pass "narrow layout uses 6 ASCII cells and merged G capacity"
 
-mkdir "$TEST_DIR/bin-df"
-cat >"$TEST_DIR/bin-df/df"<<'DF'
-#!/usr/bin/env bash
-case "$1" in
-    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' "/dev/vda1 100G ${DF_USED:-1G} 1G ${DF_PERCENT:-4}% /" ;;
-    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "/dev/vda1 104857600 1048576 103809024 ${DF_PERCENT:-4}% /" ;;
-esac
-DF
-chmod 0700 "$TEST_DIR/bin-df/df";
-stable_disk_chars(){ local line; line=$(COLUMNS=80 PATH="$TEST_DIR/bin-df:$PATH" bash "$TEST_DIR/t" | sed -E $'s/\033\[[0-9;]*m//g' | sed -n '/根盘/p'); bar_text "$line"; }
-stable_disk_line(){ COLUMNS=80 PATH="$TEST_DIR/bin-df:$PATH" bash "$TEST_DIR/t" | sed -E $'s/\033\[[0-9;]*m//g' | sed -n '/根盘/p'; }
-# 4% → 0.24 格四舍五入为 0：合法空条，不得要求出现填充字符。
-assert_eq '━━━━━━' "$(DF_PERCENT=4 stable_disk_chars)" "disk bar at 4% is six empty heavy cells";
-# 0% 与 100% 是两端边界，填充格数与字符顺序都必须精确。
-assert_eq '━━━━━━' "$(DF_PERCENT=0 stable_disk_chars)" "disk bar at 0% is six empty heavy cells";
-assert_eq '██████' "$(DF_PERCENT=100 stable_disk_chars)" "disk bar at 100% is six filled block cells";
-for df_percent in 0 4 100; do
-    df_line=$(DF_PERCENT="$df_percent" stable_disk_line)
-    bar_valid "$df_line" || fail "disk bar at $df_percent% must use only the block/heavy glyphs";
-    assert_eq 6 "$(bar_cells "$df_line")" "disk bar at $df_percent% has 6 cells";
+# 行首不留空格，值统一从第 8 列起。
+! printf '%s\n' "$wide_plain" | grep -q '^ ' || fail "payload rows must not keep a leading space"
+for label in 负载 内存 根盘 CPU 内核; do
+    [[ "$(printf '%s\n' "$narrow_plain" | row "$label")" == "$label"* ]] || fail "$label row must start at column 1"
 done
-assert_eq 0 "$(DF_PERCENT=4 bar_filled "$(DF_PERCENT=4 stable_disk_line)")" "disk bar at 4% rounds down to 0 filled";
-assert_eq 6 "$(DF_PERCENT=100 bar_filled "$(DF_PERCENT=100 stable_disk_line)")" "disk bar at 100% is fully filled";
-pass "disk bar handles 0/4/100 percent endpoints with exact glyph order"
+pass "payload rows start at column 1 with a single-space label separator"
 
-mkdir "$TEST_DIR/bin-alert"
-cat >"$TEST_DIR/bin-alert/df"<<'DF'
-#!/usr/bin/env bash
-case "$1" in
-    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' '/dev/vda1 100G 95G 5G 95% /' ;;
-    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vda1 104857600 99614720 5242880 95% /' ;;
-esac
-DF
-chmod 0700 "$TEST_DIR/bin-alert/df";
-alert_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-alert:$PATH" bash "$TEST_DIR/t");
-printf '%s\n' "$alert_raw"|sed -n '/根盘/p'|grep -qF $'\033[31m' || fail "critical disk usage must use theme red";
-pass "payload marks critical usage with the red warning colour"
+# 一套通用 ANSI：1;32 主机、1;34 IP、1;36 资源数字、36 已用条、39 其余。
+theme_raw=$(env -u NO_COLOR COLUMNS=80 TERM=xterm-256color PATH="$TEST_DIR/bin-stable:$PATH" bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t")
+assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[(38;2|38;5;|48;)' || true)" "payload must not use RGB, 256-colour, or background fills"
+assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[(35|95)m' || true)" "payload must not use magenta"
+assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -cE $'\033\[(9[0-7]|10[0-7])m' || true)" "payload must not use bright colour indices"
+[[ "$theme_raw" == *$'\033[1;32m'"$expected_host"* ]] || fail "hostname must use bold green 1;32"
+[[ "$theme_raw" == *$'\033[36m====='* ]] || fail "filled bar cells must use plain cyan 36"
+[[ "$theme_raw" == *$'\033[1;36m50.0%'* ]] || fail "memory percentage must use bold cyan 1;36"
+[[ "$theme_raw" == *$'\033[1;36m  15.6G/31.2G'* ]] || fail "capacity must use bold cyan 1;36"
+[[ "$theme_raw" == *$'\033[39m内存'* ]] || fail "labels must use the default foreground"
+[[ "$theme_raw" == *$'\033[1;36m1'* ]] || fail "uptime number must use bold cyan"
+[[ "$theme_raw" == *$'\033[39m 天'* ]] || fail "uptime unit must use the default foreground"
+grep -qF 'HOST="${ESC}[1;32m"' "$TEST_DIR/t" || fail "hostname colour constant must be 1;32"
+grep -qF 'IP="${ESC}[1;34m"' "$TEST_DIR/t" || fail "source IP colour constant must be 1;34"
+grep -qF 'ACCENT="${ESC}[1;36m"' "$TEST_DIR/t" || fail "resource colour constant must be 1;36"
+grep -qF 'BAR="${ESC}[36m"' "$TEST_DIR/t" || fail "bar colour constant must be 36"
+pass "payload uses one portable ANSI set with no fixed RGB"
 
-mkdir "$TEST_DIR/bin-warn"
-cat >"$TEST_DIR/bin-warn/df"<<'DF'
+# NO_COLOR 与显式 dumb 必须与彩色输出逐字节等价（只少转义）。
+plain_out=$(env NO_COLOR=1 COLUMNS=80 TERM=xterm-256color PATH="$TEST_DIR/bin-stable:$PATH" bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t")
+[[ "$plain_out" != *$'\033'* ]] || fail "NO_COLOR output still contains escape sequences"
+assert_eq "$(printf '%s' "$plain_out")" "$(printf '%s' "$theme_raw" | strip_ansi)" "NO_COLOR keeps the text identical"
+dumb_out=$(env -u NO_COLOR TERM=dumb COLUMNS=80 bash "$TEST_DIR/t")
+[[ "$dumb_out" != *$'\033'* ]] || fail "dumb terminal still receives colour"
+unset_term_out=$(env -u TERM -u NO_COLOR COLUMNS=80 PATH="$TEST_DIR/bin-stable:$PATH" bash "$TEST_DIR/bin-stable/motd-fixture" "$TEST_DIR/t")
+[[ "$unset_term_out" == *$'\033'* ]] || fail "missing TERM lost colour"
+pass "payload honours NO_COLOR and dumb terminals while keeping colour otherwise"
+
+# 独立宽度判据：用 coreutils 在 UTF-8 locale 下算显示列宽，不复刻载荷内部算法。
+widest_line(){
+    local line max=0 w; while IFS= read -r line; do
+        line=$(printf '%s' "$line"|strip_ansi)
+        w=$(printf '%s\n' "$line"|LC_ALL=C.UTF-8 wc -L); w=${w//[[:space:]]/}; [[ -n "$w" ]] || w=0
+        ((w>max))&&max=$w
+    done; printf '%s' "$max";
+}
+join_text(){ strip_ansi | tr -d '[:space:]'; }
+
+mkdir "$TEST_DIR/bin-narrow"
+cat >"$TEST_DIR/bin-narrow/hostname"<<'HOST'
 #!/usr/bin/env bash
-case "$1" in
-    -Ph) printf '%s\n' 'Filesystem Size Used Avail Use% Mounted on' '/dev/vda1 100G 75G 25G 75% /' ;;
-    *) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vda1 104857600 78643200 26214400 75% /' ;;
-esac
-DF
-chmod 0700 "$TEST_DIR/bin-warn/df";
-warn_raw=$(COLUMNS=80 PATH="$TEST_DIR/bin-warn:$PATH" bash "$TEST_DIR/t");
-printf '%s\n' "$warn_raw"|sed -n '/根盘/p'|grep -qF $'\033[33m' || fail "high disk usage must use theme yellow";
-pass "payload marks high usage with the yellow warning colour"
+printf '%s\n' 'hkpkb-edge-node-singapore-01.internal.example.net'
+HOST
+cat >"$TEST_DIR/bin-narrow/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  AMD EPYC 9654 96-Core Processor' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1' 'Hypervisor vendor:  KVM'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-narrow/hostname" "$TEST_DIR/bin-narrow/lscpu"
+
+for cols in 31 32 40 46 80; do
+    width_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-narrow:$PATH" bash "$TEST_DIR/t")
+    width=$(printf '%s\n' "$width_out" | widest_line)
+    (( width <= cols )) || fail "payload line exceeds $cols columns: $width"
+    joined=$(printf '%s' "$width_out" | join_text)
+    [[ "$joined" == *"hkpkb-edge-node-singapore-01.internal.example.net"* ]] || fail "long hostname lost at $cols columns"
+    [[ "$joined" == *"192vCPU"* ]] || fail "virtual cpu count lost at $cols columns"
+    [[ "$joined" == *"1/5/15分"* ]] || fail "load average lost at $cols columns"
+    [[ "$joined" == *"$(uname -r)"* ]] || fail "kernel lost at $cols columns"
+    pass "payload fits $cols columns and keeps every field"
+done
+
+# 物理机夹具：自洽拓扑且无 Hypervisor vendor，断言只依赖模拟输出。
+mkdir "$TEST_DIR/bin-physical-wide"
+cat >"$TEST_DIR/bin-physical-wide/hostname"<<'HOST'
+#!/usr/bin/env bash
+printf '%s\n' 'usnc-prod-edge-node-hkg-01.internal.example.com'
+HOST
+cat >"$TEST_DIR/bin-physical-wide/lscpu"<<'LSCPU'
+#!/usr/bin/env bash
+printf '%s\n' 'Model name:  Intel(R) Xeon(R) Platinum 8488C' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1'
+LSCPU
+chmod 0700 "$TEST_DIR/bin-physical-wide/hostname" "$TEST_DIR/bin-physical-wide/lscpu"
+physical_joined=$(COLUMNS=32 PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" | join_text)
+[[ "$physical_joined" == *"（96核192线程）"* ]] || fail "physical core/thread label lost at 32 columns"
+[[ "$physical_joined" == *"usnc-prod-edge-node-hkg-01.internal.example.com"* ]] || fail "long hostname lost at 32 columns"
+pass "payload keeps physical core and thread semantics at 32 columns"
 
 mkdir "$TEST_DIR/bin-cjk"
 cat >"$TEST_DIR/bin-cjk/hostname"<<'HOST'
@@ -528,53 +408,57 @@ cat >"$TEST_DIR/bin-cjk/lscpu"<<'LSCPU'
 printf '%s\n' 'Model name:  AMD 霄龙 9654 九十六核处理器' 'CPU(s):  192' 'Thread(s) per core:  2' 'Core(s) per socket:  96' 'Socket(s):  1'
 LSCPU
 chmod 0700 "$TEST_DIR/bin-cjk/hostname" "$TEST_DIR/bin-cjk/lscpu"
-for cols in 32 40 80; do
-    cjk_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-cjk:$PATH" bash "$TEST_DIR/t");
-    printf '%s' "$cjk_out" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || fail "non-ASCII payload is not valid UTF-8 at $cols columns";
-    cjk_width=$(widest_line "$cjk_out");
-    (( cjk_width <= cols )) || fail "non-ASCII payload exceeds $cols columns: $cjk_width";
-    cjk_joined=$(join_text "$cjk_out");
-    [[ "$cjk_joined" == *"香港边缘节点-零一号-生产环境-HKPK-EDGE-NODE-01"* ]] || fail "CJK hostname lost at $cols columns";
-    [[ "$cjk_joined" == *"AMD霄龙9654九十六核处理器"* ]] || fail "CJK CPU model lost at $cols columns";
+for cols in 31 32 40 80; do
+    cjk_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-cjk:$PATH" bash "$TEST_DIR/t")
+    printf '%s' "$cjk_out" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || fail "non-ASCII payload is not valid UTF-8 at $cols columns"
+    cjk_width=$(printf '%s\n' "$cjk_out" | widest_line)
+    (( cjk_width <= cols )) || fail "non-ASCII payload exceeds $cols columns: $cjk_width"
+    cjk_joined=$(printf '%s' "$cjk_out" | join_text)
+    [[ "$cjk_joined" == *"香港边缘节点-零一号-生产环境-HKPK-EDGE-NODE-01"* ]] || fail "CJK hostname lost at $cols columns"
+    [[ "$cjk_joined" == *"AMD霄龙9654九十六核处理器"* ]] || fail "CJK CPU model lost at $cols columns"
     pass "payload keeps UTF-8 text intact at $cols columns"
 done
 
-# PAM 入口（env -i + 输出重定向）没有 COLUMNS 也不是 TTY，必须走 40 列紧凑兜底，
-# 否则普通 SSH 登录在窄终端会继续折行。显式 COLUMNS=80 仍保持原 80 列布局。
-# 用最长夹具（中文主机名 + 长 CPU 型号）验证最坏情况的 40 列兜底。
-pam_like=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" bash "$TEST_DIR/t");
-pam_widest=$(widest_line "$pam_like");
-(( pam_widest > 0 )) || fail "PAM-like invocation rendered nothing";
-(( pam_widest <= 40 )) || fail "PAM-like invocation exceeds the 40 column fallback: $pam_widest";
-pass "PAM-like invocation without COLUMNS fits the 40 column fallback ($pam_widest)"
+# SSH PAM/run-parts 用 env -i 执行且没有 COLUMNS：兜底是 46 列（截图估算），不是旧的 40 列。
+pam_like=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" bash "$TEST_DIR/t")
+pam_widest=$(printf '%s\n' "$pam_like" | widest_line)
+(( pam_widest > 0 )) || fail "PAM-like invocation rendered nothing"
+(( pam_widest <= 46 )) || fail "PAM-like invocation exceeds the 46 column fallback: $pam_widest"
+[[ "$pam_like" == *'内核'* ]] || fail "PAM-like invocation lost the kernel row"
+pass "PAM-like invocation without COLUMNS fits the 46 column fallback ($pam_widest)"
 
-[[ "$pam_like" == *"欢迎登录"* ]] || fail "PAM-like invocation lost the welcome line";
-[[ "$(join_text "$pam_like")" == *"今天想做点什么？"* ]] || fail "PAM-like invocation lost the welcome prompt";
-pass "PAM-like fallback keeps the welcome lines"
+# 46 列（Termark 实测兜底）必须是宽版字段组合：主机/系统/已运行一行、10 格条、内核/架构一行。
+fallback_plain=$(run_stable 46)
+fallback_rows=$(printf '%s\n' "$fallback_plain" | trim_rows)
+[[ "$(printf '%s\n' "$fallback_rows" | sed -n 1p)" == *" ${expected_system}"*' 已运行 1 天'* ]] || fail "46 column fallback must keep host, system and uptime on one row"
+assert_eq '=====-----' "$(bar_text "$(printf '%s\n' "$fallback_rows" | row 内存)")" "46 column fallback uses the 10 cell memory bar"
+assert_eq '========--' "$(bar_text "$(printf '%s\n' "$fallback_rows" | row 根盘)")" "46 column fallback uses the 10 cell disk bar"
+[[ "$(printf '%s\n' "$fallback_rows" | row 内存)" == *'] 50.0%'* ]] || fail "46 column fallback keeps a space between bar and percent"
+[[ "$(printf '%s\n' "$fallback_rows" | row 内核)" == *"$(uname -r) （$(uname -m)）"* ]] || fail "46 column fallback keeps kernel and arch on one row with a separating space"
+pass "46 column fallback keeps the wide field combination and 10 cell bars"
 
-coloness=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" COLUMNS=80 bash "$TEST_DIR/t");
-coloness_w=$(widest_line "$coloness");
-(( coloness_w <= 80 )) || fail "explicit COLUMNS=80 exceeds 80 columns: $coloness_w";
-coloness_lines=$(printf '%s\n' "$coloness"|sed '/^$/d'|wc -l);
-assert_eq 10 "$coloness_lines" "explicit COLUMNS=80 keeps the original single-column layout";
-pass "explicit COLUMNS=80 keeps the wide layout"
+# 显式 80 列仍按宽版：稳定夹具 6 行。
+coloness=$(run_stable 80)
+coloness_w=$(printf '%s\n' "$coloness" | widest_line)
+(( coloness_w <= 80 )) || fail "explicit COLUMNS=80 exceeds 80 columns: $coloness_w"
+assert_eq 6 "$(printf '%s\n' "$coloness" | trim_rows | wc -l)" "explicit COLUMNS=80 keeps the wide layout"
 
-# 超长数字不能进入 10# 运算后回绕；去前导零后超过 4 位或大于 1000 都回退 40。
+# 超长数字不能进入 10# 运算后回绕；无效或过大都回退 32。
 for cols in 12345678901234567890 0000012345678901234 99999 1001; do
-    overflow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1);
-    [[ "$overflow_out" != *"value too great for base"* && "$overflow_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error";
-    overflow_width=$(widest_line "$overflow_out");
-    (( overflow_width > 0 && overflow_width <= 40 )) || fail "COLUMNS=$cols did not fall back to 40 columns: $overflow_width";
-    pass "COLUMNS=$cols falls back to the 40 column default"
+    overflow_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1)
+    [[ "$overflow_out" != *"value too great for base"* && "$overflow_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error"
+    overflow_width=$(printf '%s\n' "$overflow_out" | widest_line)
+    (( overflow_width > 0 && overflow_width <= 46 )) || fail "COLUMNS=$cols did not fall back to 46 columns: $overflow_width"
+    pass "COLUMNS=$cols falls back to the 46 column default"
 done
 
-# COLUMNS 带前导零必须按十进制解析，不能触发八进制错误或回退到别的宽度。
-for cols in 00032 032 00080; do
-    numeric=$((10#$cols));
-    zero_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1);
-    [[ "$zero_out" != *"value too great for base"* && "$zero_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error";
-    zero_width=$(widest_line "$zero_out");
-    (( zero_width <= numeric )) || fail "COLUMNS=$cols wrapped to $zero_width columns instead of $numeric";
+# COLUMNS 带前导零必须按十进制解析。
+for cols in 00031 031 00032 00080; do
+    numeric=$((10#$cols))
+    zero_out=$(COLUMNS="$cols" PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TEST_DIR/t" 2>&1)
+    [[ "$zero_out" != *"value too great for base"* && "$zero_out" != *"syntax error"* ]] || fail "COLUMNS=$cols triggered an arithmetic error"
+    zero_width=$(printf '%s\n' "$zero_out" | widest_line)
+    (( zero_width <= numeric )) || fail "COLUMNS=$cols wrapped to $zero_width columns instead of $numeric"
     pass "COLUMNS=$cols is parsed as decimal $numeric"
 done
 mkdir "$TEST_DIR/bin-empty"
@@ -1713,22 +1597,20 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     load_motd; motd_login_hook_install >/dev/null 2>&1
     out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
     [[ "$plain" == *'上次登录 2026-12-01 03:25:52'* ]] || fail "IPv6 last-login time line"
-    [[ "$plain" == *'来源 IP  2001:db8::42'* ]] || fail "IPv6 source uses 来源 IP"
+    [[ "$plain" == *'来源     2001:db8::42'* ]] || fail "IPv6 source shares the 9 column label field"
     [[ "$out" == *$'\033[39m2026-12-01 03:25:52'* ]] || fail "last-login time must inherit the default foreground"
     [[ "$out" != *$'\033[38;'* ]] || fail "last-login must not carry a fixed RGB foreground"
-    [[ "$out" == *$'\033[35m2001:db8::42'* ]] || fail "source must use theme magenta"
-    ! printf '%s' "$plain" | grep -q '欢迎登录\|系统  \|内核' || fail "--last-login must not repeat the welcome panel"
-    # 底部横线只在 PAM 登录渲染路径出现：位于登录记录之后、比两条记录都靠下。
-    rule_line=$(printf '%s\n' "$plain" | grep -n '^━' | tail -1 | cut -d: -f1)
-    [[ -n "$rule_line" ]] || fail "login path must end with a heavy rule"
-    assert_eq 3 "$rule_line" "bottom rule follows the login record"
-    assert_eq "$(printf '━%.0s' {1..38})" "$(printf '%s\n' "$plain" | sed -n "${rule_line}p")" "bottom rule is 38 heavy cells"
-    pass "IPv4/IPv6 time and source render in the approved colours"
+    [[ "$out" == *$'\033[1;34m2001:db8::42'* ]] || fail "source must use bold blue 1;34"
+    ! printf '%s' "$plain" | grep -q '内核\|负载' || fail "--last-login must not repeat the status panel"
+    [[ "$(printf '%s\n' "$plain" | sed '/^$/d' | wc -l)" == 2 ]] || fail "login path prints exactly the two aligned rows"
+    # 两行值必须从同一列开始：中文 4 字(8 列)+1 空格 与 中文 2 字(4 列)+5 空格 都是 9 列前缀。
+    [[ "$plain" == *$'上次登录 2026-12-01 03:25:52'* && "$plain" == *$'来源     2001:db8::42'* ]] || fail "login rows must share a 9 column prefix"
+    pass "IPv4/IPv6 time and source render aligned in the approved colours"
 )
 (
     root="$TEST_DIR/login-hostname"; login_fixture "$root" '2026-12-01T03:25:52+08:00 build.example.internal'
     load_motd; out=$(login_payload root); plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
-    [[ "$plain" == *'来源     build.example.internal'* ]] || fail "hostname source uses 来源 label"
+    [[ "$plain" == *'来源     build.example.internal'* ]] || fail "hostname source keeps the aligned 来源 label"
     [[ "$plain" != *'来源 IP'* ]] || fail "hostname must not be labelled 来源 IP"
     pass "hostname source uses 来源"
 )
@@ -1736,9 +1618,9 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     root="$TEST_DIR/login-nohistory"; login_fixture "$root" ''
     load_motd; out=$(login_payload root)
     plain=$(printf '%s' "$out" | sed -E $'s/\033\\[[0-9;]*m//g')
-    assert_eq "$(printf '━%.0s' {1..38})" "$plain" "missing history prints only the bottom rule"
-    [[ "$out" == *$'\033[39m'* ]] || fail "bottom rule must inherit the default foreground"
-    pass "missing history keeps the bottom rule only"
+    [[ -z "${plain//[[:space:]]/}" ]] || fail "missing history must print no login rows"
+    [[ "$out" != *$'\033'* ]] || fail "missing history must not emit stray escapes"
+    pass "missing history stays silent for the PAM hook"
 )
 (
     root="$TEST_DIR/login-ipnohost"; login_fixture "$root" '2026-12-01T03:25:52+08:00 '
