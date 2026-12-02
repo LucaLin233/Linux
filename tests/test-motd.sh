@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 7d640d9b73825fdb210b8c679d133f8cf65c9a42924e667886367d6cabaf22c8 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq 8b208ba082838f384aadcc5ab0e15c262fa136aa1ba5ef159764d25af0071ffe "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 
 # 版式断言统一用稳定夹具：固定 uptime/内存/根盘/CPU 采样/型号，避免宿主实时值改变断行位置。
 rm -rf "$TEST_DIR/bin-stable"
@@ -462,6 +462,23 @@ physical_joined=$(COLUMNS=32 PATH="$TEST_DIR/bin-physical-wide:$PATH" bash "$TES
 [[ "$physical_joined" == *"96核192线程"* ]] || fail "physical core/thread label lost at 32 columns"
 [[ "$physical_joined" == *"usnc-prod-edge-node-hkg-01.internal.example.com"* ]] || fail "long hostname lost at 32 columns"
 pass "payload keeps physical core and thread semantics at 32 columns"
+
+# 真实 32 列 PTY 回归：没有 COLUMNS，payload 的 stdout 是终端。
+# 宽度必须在命令替换外判定，否则 motd_columns 在 $(...) 里只看到管道，
+# 会错误退回 46 列；旧版在这里输出 46 列，32 列终端会折行。
+# payload 自己的 stderr 在 script 子命令内重定向到文件；外层 2> 只抓 wrapper
+# 的 stderr。两者分开断言，确保只看 fd 1 的实现能通过、改用 fd 2 的变异会失败。
+pty_out="$TEST_DIR/pty-out" pty_child_err="$TEST_DIR/pty-child-err" pty_wrapper_err="$TEST_DIR/pty-wrapper-err"
+env -u COLUMNS TERM=xterm-256color PATH="$TEST_DIR/bin-stable:$PATH" script -qec "stty cols 32 rows 24; exec bash '$TEST_DIR/bin-stable/motd-fixture' '$TEST_DIR/t' 2>'$pty_child_err'" /dev/null >"$pty_out" 2>"$pty_wrapper_err" || fail "32-column PTY run failed";
+[[ ! -s "$pty_child_err" ]] || fail "32-column PTY payload wrote to stderr: $(cat "$pty_child_err")";
+[[ ! -s "$pty_wrapper_err" ]] || fail "32-column PTY wrapper wrote to stderr: $(cat "$pty_wrapper_err")";
+pty_text=$(tr -d '\r' <"$pty_out");
+pty_width=$(printf '%s\n' "$pty_text" | widest_line);
+assert_eq 32 "$pty_width" "32-column PTY autodetects the width instead of the 46 column fallback";
+pty_joined=$(printf '%s' "$pty_text" | join_text);
+[[ "$pty_joined" == *"motd-stable-host"* ]] || fail "32-column PTY lost the host entry";
+[[ "$pty_joined" == *"CPU"* ]] || fail "32-column PTY lost the CPU row";
+pass "payload autodetects 32 columns from a real PTY without COLUMNS ($pty_width)"
 
 mkdir "$TEST_DIR/bin-cjk"
 cat >"$TEST_DIR/bin-cjk/hostname"<<'HOST'
