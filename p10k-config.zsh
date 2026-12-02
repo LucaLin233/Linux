@@ -1826,7 +1826,7 @@
   # Applied from design/p10k-rainbow/rainbow.html (sha256 b94aaf3e...0b400).
   # Base segment layout: root@host left, no outer frame hooks.
   typeset -g POWERLEVEL9K_LEFT_PROMPT_ELEMENTS=(context dir vcs newline prompt_char)
-  typeset -g POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS=(status command_execution_time background_jobs disk_usage newline)
+  typeset -g POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS=(status command_execution_time background_jobs newline)
   typeset -g POWERLEVEL9K_MULTILINE_FIRST_PROMPT_PREFIX=''
   typeset -g POWERLEVEL9K_MULTILINE_NEWLINE_PROMPT_PREFIX=''
   typeset -g POWERLEVEL9K_MULTILINE_LAST_PROMPT_PREFIX=''
@@ -1840,7 +1840,9 @@
   typeset -g POWERLEVEL9K_PROMPT_CHAR_OK_{VIINS,VICMD,VIVIS,VIOWR}_FOREGROUND=244
   typeset -g POWERLEVEL9K_PROMPT_CHAR_ERROR_{VIINS,VICMD,VIVIS,VIOWR}_FOREGROUND=131
   typeset -g POWERLEVEL9K_PROMPT_CHAR_{OK,ERROR}_VIINS_CONTENT_EXPANSION='❯'
-  typeset -g POWERLEVEL9K_PROMPT_CHAR_LEFT_RIGHT_WHITESPACE=' '
+  # One-cell gap after the prompt char: the single space comes from p10k's
+  # LEFT_SEGMENT_END_SEPARATOR, so keep this empty to avoid a second space.
+  typeset -g POWERLEVEL9K_PROMPT_CHAR_LEFT_RIGHT_WHITESPACE=
 
   typeset -g POWERLEVEL9K_DIR_BACKGROUND=67
   typeset -g POWERLEVEL9K_DIR_{FOREGROUND,ANCHOR_FOREGROUND,SHORTENED_FOREGROUND}=233
@@ -1860,14 +1862,53 @@
   typeset -g POWERLEVEL9K_BACKGROUND_JOBS_FOREGROUND=235
   typeset -g POWERLEVEL9K_BACKGROUND_JOBS_VISUAL_IDENTIFIER_EXPANSION='⚙'
   typeset -g POWERLEVEL9K_BACKGROUND_JOBS_ICON_BEFORE_CONTENT=false
-  typeset -g POWERLEVEL9K_DISK_USAGE_ONLY_WARNING=true
+  # 根分区剩余可用量（常显）：读 df -hP -- / 的 Avail 列，只显示一个值，如 “disk 327G”。
+  # 不显示 已用/总量，也不把 df 的 1024 进制 G 说成十进制 GB。
+  # 使用率只用于 90/95 两档告警配色；平时中性浅色底。
   typeset -g POWERLEVEL9K_DISK_USAGE_WARNING_LEVEL=90
   typeset -g POWERLEVEL9K_DISK_USAGE_CRITICAL_LEVEL=95
-  typeset -g POWERLEVEL9K_DISK_USAGE_WARNING_BACKGROUND=179
-  typeset -g POWERLEVEL9K_DISK_USAGE_CRITICAL_BACKGROUND=174
-  typeset -g POWERLEVEL9K_DISK_USAGE_{WARNING,CRITICAL}_FOREGROUND=235
-  typeset -g POWERLEVEL9K_DISK_USAGE_{WARNING,CRITICAL}_VISUAL_IDENTIFIER_EXPANSION=''
-  typeset -g POWERLEVEL9K_DISK_USAGE_{WARNING,CRITICAL}_CONTENT_EXPANSION='disk ${P9K_CONTENT}'
+  typeset -g POWERLEVEL9K_ROOT_DISK_NORMAL_BACKGROUND=223
+  typeset -g POWERLEVEL9K_ROOT_DISK_WARNING_BACKGROUND=179
+  typeset -g POWERLEVEL9K_ROOT_DISK_CRITICAL_BACKGROUND=174
+  typeset -g POWERLEVEL9K_ROOT_DISK_{NORMAL,WARNING,CRITICAL}_FOREGROUND=235
+
+  # 短时缓存：每 5 秒最多起一次 df，其余提示符重绘直接用缓存值。
+  typeset -g  _p10k_root_disk_avail=
+  typeset -gi _p10k_root_disk_pct=0
+  typeset -gi _p10k_root_disk_next=0
+
+  function _p10k_root_disk_refresh() {
+    [[ -x /usr/bin/df ]] || return 1
+    local out
+    out=$(LC_ALL=C /usr/bin/df -hP -- / 2>/dev/null) || return 1
+    local -a lines f
+    lines=(${(f)out})
+    (( $#lines >= 2 )) || return 1
+    f=(${=lines[2]})
+    (( $#f >= 6 )) || return 1
+    local avail=$f[4] pct=${f[5]%%\%}
+    # Avail 形如 327G / 1.2T；使用率必须是 0-100 的整数。
+    [[ $avail == (<->(|.<->))(|[KMGTPE]) ]] || return 1
+    [[ $pct == <0-100> ]] || return 1
+    _p10k_root_disk_avail=$avail
+    _p10k_root_disk_pct=$pct
+    return 0
+  }
+
+  function prompt_root_disk() {
+    if [[ -z $_p10k_root_disk_avail ]] || (( SECONDS >= _p10k_root_disk_next )); then
+      _p10k_root_disk_refresh
+      _p10k_root_disk_next=$(( SECONDS + 5 ))
+    fi
+    [[ -n $_p10k_root_disk_avail ]] || return
+    if (( _p10k_root_disk_pct >= ${POWERLEVEL9K_DISK_USAGE_CRITICAL_LEVEL:-95} )); then
+      p10k segment -s CRITICAL -t "disk ${_p10k_root_disk_avail}"
+    elif (( _p10k_root_disk_pct >= ${POWERLEVEL9K_DISK_USAGE_WARNING_LEVEL:-90} )); then
+      p10k segment -s WARNING -t "disk ${_p10k_root_disk_avail}"
+    else
+      p10k segment -s NORMAL -t "disk ${_p10k_root_disk_avail}"
+    fi
+  }
   typeset -g POWERLEVEL9K_COMMAND_EXECUTION_TIME_BACKGROUND=179
   typeset -g POWERLEVEL9K_COMMAND_EXECUTION_TIME_FOREGROUND=236
   # Canvas shows the bare duration, no clock icon.
@@ -1881,15 +1922,94 @@
 
   # 巡检扩展
   typeset -g POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS=(
-    "${(@)POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS[1,-2]}" load ram newline
+    "${(@)POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS[1,-2]}" cpu_usage ram root_disk newline
   )
-  typeset -g POWERLEVEL9K_LOAD_WHICH=5
-  typeset -g POWERLEVEL9K_LOAD_NORMAL_BACKGROUND=252
-  typeset -g POWERLEVEL9K_LOAD_WARNING_BACKGROUND=179
-  typeset -g POWERLEVEL9K_LOAD_CRITICAL_BACKGROUND=174
-  typeset -g POWERLEVEL9K_LOAD_{NORMAL,WARNING,CRITICAL}_FOREGROUND=235
-  typeset -g POWERLEVEL9K_LOAD_VISUAL_IDENTIFIER_EXPANSION=''
-  typeset -g POWERLEVEL9K_LOAD_CONTENT_EXPANSION='load ${P9K_CONTENT}'
+  # CPU 占用率（0-100）：替换原 5 分钟 load，语义与颜色沿用原白/黄/玫瑰三档。
+  # 忙 = user+nice+system+irq+softirq+steal；idle 与 iowait 不计忙；
+  # guest/guest_nice 已含在 user/nice 内，不再单列，避免重复计算。
+  # 阈值与原来的 load 一致：>50 黄，>70 玫瑰。
+  # 常态底色用浅雾紫 146，与 RAM 雾青 109、disk 浅麦 223 分开。
+  typeset -g POWERLEVEL9K_CPU_USAGE_NORMAL_BACKGROUND=146
+  typeset -g POWERLEVEL9K_CPU_USAGE_WARNING_BACKGROUND=179
+  typeset -g POWERLEVEL9K_CPU_USAGE_CRITICAL_BACKGROUND=174
+  typeset -g POWERLEVEL9K_CPU_USAGE_{NORMAL,WARNING,CRITICAL}_FOREGROUND=235
+
+  # 采样用上一次的 /proc/stat 累计计数；每次提示符刷新读一次首行，不 sleep、不起进程。
+  # 配置加载时先取一次基线，首个提示符渲染（约 1 秒后）就拿到真实时间窗的第二次采样，
+  # 新开终端无需按键或回车即可显示 “cpu N%”，不再一直停在 “cpu —”。
+  # 不用异步钩子或后台进程，因此反复重读配置也不会重复注册或遗留文件描述符。
+  # 只声明类型、不清值：已运行的 shell 重读配置时沿用现有基线，不闪一帧占位。
+  typeset -g _p10k_cpu_prev_total
+  typeset -gi _p10k_cpu_prev_busy
+  typeset -gi _p10k_cpu_total
+  typeset -gi _p10k_cpu_busy
+
+  # 读 /proc/stat 首行，把全机累计总计数与忙计数写入 _p10k_cpu_total / _p10k_cpu_busy。
+  function _p10k_cpu_read() {
+    local line
+    local -a f
+    { read -r line < /proc/stat } 2>/dev/null || return 1
+    [[ $line == cpu[[:space:]]* ]] || return 1
+    f=(${=line#cpu})
+    (( $#f >= 8 )) || return 1
+    _p10k_cpu_total=$(( f[1]+f[2]+f[3]+f[4]+f[5]+f[6]+f[7]+f[8] ))
+    _p10k_cpu_busy=$(( _p10k_cpu_total - f[4] - f[5] ))
+    return 0
+  }
+
+  # 仅在没有基线时建立首个基线；失败时首个提示符仍显示 “cpu —”，下次刷新再补。
+  if [[ -z $_p10k_cpu_prev_total ]]; then
+    _p10k_cpu_read && {
+      _p10k_cpu_prev_total=$_p10k_cpu_total
+      _p10k_cpu_prev_busy=$_p10k_cpu_busy
+    }
+  fi
+
+  # 纯计算：用当前计数和已存基线算 0-100 整数，结果写入 _p10k_cpu_result。
+  # 计数未前进时返回 1，调用方沿用上次结果或显示 “cpu —”。直接调用，不用 $( ) 以免 fork。
+  function _p10k_cpu_pct() {
+    local -i dt=$(( _p10k_cpu_total - _p10k_cpu_prev_total ))
+    local -i db=$(( _p10k_cpu_busy - _p10k_cpu_prev_busy ))
+    (( dt > 0 )) || return 1
+    (( db < 0 )) && db=0
+    local -i pct=$(( (db*100 + dt/2) / dt ))
+    (( pct < 0 )) && pct=0
+    (( pct > 100 )) && pct=100
+    typeset -gi _p10k_cpu_result=$pct
+    return 0
+  }
+
+  function prompt_cpu_usage() {
+    if ! _p10k_cpu_read; then
+      p10k segment -s NORMAL -t 'cpu —'
+      return
+    fi
+    if [[ -z ${_p10k_cpu_prev_total:-} ]] || (( _p10k_cpu_total <= _p10k_cpu_prev_total )); then
+      # 同一 jiffy 内重绘，没有新计数差：只补基线，沿用上次结果，不闪回 —。
+      _p10k_cpu_prev_total=$_p10k_cpu_total
+      _p10k_cpu_prev_busy=$_p10k_cpu_busy
+      if [[ -n ${_p10k_cpu_last:-} ]]; then
+        typeset -gi _p10k_cpu_result=$_p10k_cpu_last
+      else
+        p10k segment -s NORMAL -t 'cpu —'
+        return
+      fi
+    else
+      _p10k_cpu_pct
+      _p10k_cpu_prev_total=$_p10k_cpu_total
+      _p10k_cpu_prev_busy=$_p10k_cpu_busy
+      typeset -g _p10k_cpu_last=$_p10k_cpu_result
+    fi
+
+    if (( _p10k_cpu_result > 70 )); then
+      p10k segment -s CRITICAL -t "cpu ${_p10k_cpu_result}%%"
+    elif (( _p10k_cpu_result > 50 )); then
+      p10k segment -s WARNING -t "cpu ${_p10k_cpu_result}%%"
+    else
+      p10k segment -s NORMAL -t "cpu ${_p10k_cpu_result}%%"
+    fi
+  }
+
   typeset -g POWERLEVEL9K_RAM_BACKGROUND=109
   typeset -g POWERLEVEL9K_RAM_FOREGROUND=235
   typeset -g POWERLEVEL9K_RAM_VISUAL_IDENTIFIER_EXPANSION=''
