@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="e2d54d505aa733acc768c2de5ae0b3261bf9388b19afc615206f960f33199af9"
+readonly MOTD_PAYLOAD_SHA256="7d640d9b73825fdb210b8c679d133f8cf65c9a42924e667886367d6cabaf22c8"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2107,6 +2107,101 @@ case "$motd_mode" in
     *) printf 'usage: %s [--last-login]\n' "${0##*/}" >&2; exit 2 ;;
 esac
 
+ESC=$'\033'
+# 四区版式去掉固定标签列：正文从第一列起，主机名自身作首区入口，
+# 主机/资源/平台之间仍各留一个空行，行尾用默认背景补齐到同一面板宽。
+# 一套终端 ANSI 输出适配深浅色：正文、容量、日期用默认前景，只有关键值和
+# 进度条用低饱和强调色。不读 TERM/COLORTERM，也不探测 OSC；
+# NO_COLOR 与 TERM=dumb 只去掉 ANSI。
+if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; then
+    RESET=""; FG_RESET=""; TEXT=""; DEF_FG=""
+    HOST_WEL=""; NUM_WEL=""; UNIT_WEL=""
+    INK_RES=""; BAR_CPU=""; FILL_CPU=""; BAR_MEM=""; FILL_MEM=""; BAR_DISK=""; FILL_DISK=""
+    PCT_CPU=""; PCT_MEM=""; PCT_DISK=""
+    SYS_PLA=""; CPU_PLA=""; MUTED_PLA=""; KERN_PLA=""
+    INK_SES=""; IP_SES=""; RULE_SES=""
+else
+    RESET="${ESC}[0m"
+    FG_RESET="${ESC}[0m"
+    TEXT="${ESC}[22;39m"
+    # 正文、容量和日期统一走终端默认前背景；深浅由客户端配色表解析。
+    DEF_FG="${ESC}[22;39m"
+    # 低饱和单套配色：主机名/运行时长数字与 CPU 用终端蓝，处理器型号常规青，
+    # 内存绿填充、硬盘暖黄填充，系统名加粗低饱和蓝绿、内核常规暖金；来源 IP 维持终端蓝。
+    HOST_WEL="${ESC}[1;34m"; NUM_WEL="${ESC}[1;34m"; UNIT_WEL="$DEF_FG"
+    INK_RES="$DEF_FG"
+    BAR_CPU="${ESC}[27;1;34m"; FILL_CPU="${ESC}[7;22;34m"; PCT_CPU="${ESC}[1;34m"
+    BAR_MEM="${ESC}[27;22;39m"; FILL_MEM="${ESC}[7;22;32m"; PCT_MEM="${ESC}[1;39m"
+    BAR_DISK="${ESC}[27;22;33m"; FILL_DISK="${ESC}[7;33m"; PCT_DISK="${ESC}[1;39m"
+    SYS_PLA="${ESC}[1;38;2;50;118;106m"; CPU_PLA="${ESC}[22;36m"; MUTED_PLA="$DEF_FG"; KERN_PLA="${ESC}[22;33m"
+    INK_SES="$DEF_FG"; IP_SES="${ESC}[1;34m"; RULE_SES="${ESC}[22;34m"
+fi
+
+# 内容宽度即整块面板宽度；窄屏仍用 6 格条，宽屏 10 格。
+content_w=$COLS
+if (( content_w >= 33 )); then BARW=10; else BARW=6; fi
+
+zpad(){ local n="$1"; (( n > 0 )) && printf '%*s' "$n" ''; }
+# 字段左对齐到固定宽度（正文标签列沿用旧版左对齐）。
+zfield(){ printf '%s%s' "$1" "$(zpad $(( $2 - $(text_width "$1") )))"; }
+# 一行内容：从第一列起按段边界折行，单段超宽时按完整 UTF-8 字符切分；
+# 每行末尾铺默认底空格补齐到同一面板宽。参数为段列表（段格式 "SGR|文本"）。
+zrow(){
+    local -a segs=("$@")
+    local idx=0 count=${#segs[@]} sw avail cut head out curw first=1 limit indent use_indent
+    indent=$(( ${ZROW_INDENT:-0} ))
+    (( content_w - indent >= 8 )) || indent=0
+    while (( idx < count )) || (( first == 1 )); do
+        # 收集本行：首行占满内容宽；续行优先与 ZROW_INDENT 值列对齐，
+        # 但整段字段在该缩进下放不下时退回 1 列内边距，保证 IP、内核等不被切断。
+        limit=$content_w
+        use_indent=$indent
+        if (( first == 0 && use_indent > 0 )); then
+            sw=$(text_width "${segs[$idx]#*|}")
+            (( sw <= content_w - use_indent )) || use_indent=0
+            limit=$(( content_w - use_indent ))
+        fi
+        out=""; curw=0
+        while (( idx < count )); do
+            sw=$(text_width "${segs[$idx]#*|}")
+            (( sw > 0 )) || { out+="${segs[$idx]%%|*}${segs[$idx]#*|}"; idx=$((idx+1)); continue; }
+            avail=$(( limit - curw ))
+            if (( sw <= avail )); then
+                out+="${segs[$idx]%%|*}${segs[$idx]#*|}"
+                curw=$(( curw + sw )); idx=$((idx+1))
+                continue
+            fi
+            # 整段在下一行放得下时优先换行，保持字段边界完整。
+            if (( sw <= limit && curw > 0 )); then break; fi
+            (( avail >= 1 )) || break
+            utf8_cut "${segs[$idx]#*|}" "$avail"
+            head="$UTF8_HEAD"
+            [[ -n "$head" ]] || break
+            out+="${segs[$idx]%%|*}${head}"
+            segs[$idx]="${segs[$idx]%%|*}|${UTF8_REST}"
+            curw=$(( curw + $(text_width "$head") ))
+            break
+        done
+        if (( first == 1 )); then
+            printf '%s%s%s\n' "$out" "$(zpad $(( COLS - curw )))" "$RESET"
+        else
+            printf '%s%s%s%s\n' "$(zpad "$use_indent")" "$out" "$(zpad $(( COLS - use_indent - curw )))" "$RESET"
+        fi
+        first=0
+        (( idx < count )) || break
+    done
+}
+# 稳定 ASCII 进度条：= 为已用（反白），- 为空；作为可折行的一段返回。
+zbar(){ local pct="$1" barsgr="$2" fillsgr="$3" n i out
+    n=$(awk -v p="$pct" -v w="$BARW" 'BEGIN{n=int(p*w/100+0.5); if(n<0)n=0; if(n>w)n=w; print n}')
+    out="["
+    for ((i=0; i<n; i++)); do out+="${fillsgr}=${barsgr}"; done
+    for ((i=n; i<BARW; i++)); do out+="-"; done
+    out+="]"
+    printf '%s|%s' "$barsgr" "$out"
+}
+
+
 hostname_value=$(hostname 2>/dev/null)
 is_ipv4_address() {
     local value="$1" octet
@@ -2170,6 +2265,9 @@ login_query() {
     return 1
 }
 
+zses_row(){ local lab="$1" sgr="$2" text="$3"; local ZROW_INDENT=10; zrow "${DEF_FG}|$(zfield "$lab" 8)  " "${sgr}|${text}"; }
+# 会话区末尾的等宽细线：终端默认前景，NO_COLOR 下不带 ANSI。
+zrule(){ local i line=""; for ((i=0; i<COLS; i++)); do line+="─"; done; printf '%s%s%s\n' "$RULE_SES" "$line" "$RESET"; }
 render_last_login() {
     local user="${PAM_USER:-}" raw time host kind
     if raw=$(login_query "$user"); then
@@ -2178,8 +2276,8 @@ render_last_login() {
             host="${raw#"${raw%%[[:space:]]*}"}"
             host="${host#"${host%%[![:space:]]*}"}"
             host="${host%"${host##*[![:space:]]}"}"
-            # 两行共用 9 列标签宽度：上次登录(8)+1 空格；来源(4)+5 空格。
-            print_row 9 "${LABEL}上次登录${FG_RESET} " "${TEXT}|${time}"
+            printf '\n'
+            zses_row "上次登录" "$INK_SES" "$time"
             if is_ipv4_address "$host" || is_ipv6_address "$host"; then
                 kind=ip
             elif is_hostname "$host"; then
@@ -2188,9 +2286,10 @@ render_last_login() {
                 kind=""
             fi
             case "$kind" in
-                ip) print_row 9 "${LABEL}来源${FG_RESET}     " "${IP}|${host}" ;;
-                host) print_row 9 "${LABEL}来源${FG_RESET}     " "${TEXT}|${host}" ;;
+                ip) zses_row "来源 IP" "$IP_SES" "$host" ;;
+                host) zses_row "来源 IP" "$INK_SES" "$host" ;;
             esac
+            zrule
         fi
     fi
 }
@@ -2210,12 +2309,12 @@ if [[ -n "$uptime_seconds" ]]; then
         hours=int(total%86400/3600)
         minutes=int(total%3600/60)
         if (days > 0) {
-            printf "number\t%d\nunit\t 天\n", days
-            if (hours > 0) printf "number\t %d\nunit\t 小时\n", hours
+            printf "number\t%d\nunit\t天\n", days
+            if (hours > 0) printf "number\t%d\nunit\t小时\n", hours
         } else if (hours > 0) {
-            printf "number\t%d\nunit\t 小时\nnumber\t %d\nunit\t 分\n", hours, minutes
+            printf "number\t%d\nunit\t小时\nnumber\t%d\nunit\t分\n", hours, minutes
         } else if (minutes > 0) {
-            printf "number\t%d\nunit\t 分\n", minutes
+            printf "number\t%d\nunit\t分\n", minutes
         } else {
             printf "unit\t不到 1 分\n"
         }
@@ -2232,6 +2331,7 @@ system_value=$(awk -F= '
     /^NAME=/ { name=$2; gsub(/^"|"$/, "", name) }
     /^VERSION_ID=/ { version=$2; gsub(/^"|"$/, "", version) }
     /^VERSION=/ { long_version=$2; gsub(/^"|"$/, "", long_version) }
+    /^VERSION_CODENAME=/ { codename=$2; gsub(/^"|"$/, "", codename) }
     /^PRETTY_NAME=/ { pretty=$2; gsub(/^"|"$/, "", pretty) }
     END {
         sub(/ GNU\/Linux$/, "", name)
@@ -2241,10 +2341,19 @@ system_value=$(awk -F= '
             sub(/[[:space:]]+Linux[[:space:]]+[0-9].*$/, "", name)
         }
         if (version == "") version=long_version
-        if (name != "") printf "%s%s", name, (version != "" ? " " version : "")
+        # 代号取自 VERSION_CODENAME；名称里已含同名括号时不重复追加。
+        if (name != "") {
+            printf "%s%s", name, (version != "" ? " " version : "")
+            if (codename != "" && name !~ /\(" codename "\)/) printf " (%s)", codename
+        }
     }
 ' /etc/os-release 2>/dev/null)
 [[ -n "$system_value" ]] || system_value=$(uname -s)
+system_name="$system_value"; system_codename=""
+if [[ "$system_value" == *" ("*")" ]]; then
+    system_name=${system_value% (*}
+    system_codename="${system_value##* (}"; system_codename="${system_codename%)}"
+fi
 
 # CPU：型号取 lscpu，回退 /proc/cpuinfo（x86 与 ARM 键名不同），最后回退架构。
 # 逻辑 CPU 数取 lscpu CPU(s)，回退 /proc/cpuinfo 处理器条目数。
@@ -2305,50 +2414,6 @@ if [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
     fi
 fi
 
-ESC=$'\033'
-if [[ -n "${NO_COLOR+x}" || ( "${TERM:-}" == dumb && "${TERM@a}" == *x* ) ]]; then
-    RESET=""; FG_RESET=""; TEXT=""; LABEL=""; HOST=""; IP=""; ACCENT=""; BAR=""
-else
-    # 一套通用 ANSI：主机名 1;32、来源 IP 1;34、资源数字 1;36、已用条 36，其余默认前景 39。
-    # 不用 truecolor、固定 RGB 或亮色/暗色索引，颜色由用户终端的配色表解析。
-    RESET="${ESC}[0m"
-    FG_RESET="${ESC}[22;39m"
-    TEXT="${ESC}[39m"
-    LABEL="${ESC}[39m"
-    HOST="${ESC}[1;32m"
-    IP="${ESC}[1;34m"
-    ACCENT="${ESC}[1;36m"
-    BAR="${ESC}[36m"
-fi
-
-# 宽版 10 格、窄版 6 格；只用 ASCII，避免不同字体的块字符宽度差异。
-# 38 列是 10 格条加满容量值仍能单行放下的实测边界，36–37 列退回 6 格保持一字段一行。
-BAR_CELLS=6
-(( COLS >= 38 )) && BAR_CELLS=10
-
-# 把条拆成已用（36）与未用（39）两段，供 print_row 作为普通文本段计数与折行。
-make_bar() {
-    local filled="$1"
-    local i
-
-    BAR_FILLED=""
-    BAR_TRACK=""
-    for (( i = 0; i < BAR_CELLS; i++ )); do
-        if (( i < filled )); then BAR_FILLED+="="; else BAR_TRACK+="-"; fi
-    done
-}
-
-bar_fill() {
-    local percent="$1"
-    [[ "$BAR_CELLS" -gt 0 ]] || { printf '0'; return; }
-    awk -v value="$percent" -v cells="$BAR_CELLS" 'BEGIN {
-        filled=int(value * cells / 100 + 0.5)
-        if (filled > cells) filled=cells
-        if (filled < 0) filled=0
-        printf "%d", filled
-    }'
-}
-
 # 终端显示宽度：ASCII 计 1 列，CJK 等 3/4 字节字符计 2 列，其余计 1 列。
 text_width() {
     printf '%s' "$1" | sed -E $'s/\033\\[[0-9;]*m//g' | od -An -tu1 -v | awk '
@@ -2366,7 +2431,6 @@ text_width() {
 }
 
 # 在 LC_ALL=C 下按字节前缀切开再回退到完整字符，得到不超过 limit 列的前缀。
-# 结果放在 UTF8_HEAD / UTF8_REST；cut 永远是 UTF-8 边界，不会产生半个字符。
 utf8_cut() {
     local text="$1" limit="$2" cut
     cut=$(printf '%s' "$text" | od -An -tu1 -v | awk -v limit="$limit" '
@@ -2414,11 +2478,9 @@ print_row() {
         cut=${segment#*|}
         if (( line + width > COLS )); then
             if (( prefix_width + width <= COLS )); then
-                # 段本身放得下一整行：整段换行，不切断。
                 printf '\n%s' "$indent"
                 line=$prefix_width
             else
-                # 单段比整行还宽：按完整字符切分，续行与正文对齐。
                 while [[ -n "$cut" ]] && (( line + $(text_width "$cut") > COLS )); do
                     available=$(( COLS - line ))
                     if (( available < 1 )); then
@@ -2450,97 +2512,131 @@ print_row() {
     printf '%s\n' "$RESET"
 }
 
-# --last-login 只输出底部两行登录历史；欢迎面板仍由 run-parts 无参模式生成。
+# --last-login 只输出底部登录区；主面板才做 CPU 短采样。
 if [[ "$motd_mode" == "--last-login" ]]; then
     render_last_login
     exit 0
 fi
 
-load_average=$(awk '{printf "%.2f/%.2f/%.2f", $1, $2, $3}' /proc/loadavg 2>/dev/null)
-[[ -n "$load_average" ]] || load_average=-
+# CPU 占用：/proc/stat 两次差分，约 0.2 秒，只在主面板采一次；采不到就显示破折号。
+# 只累加 user..steal 前八项：guest/guest_nice 已计入 user/nice，重复相加会高估。
+# 计数用 %.0f，避免 mawk 的 32 位整数范围在长时间运行的机器上溢出。
+cpu_snapshot() { awk '/^cpu /{ t=0; for (i=2;i<=9 && i<=NF;i++) t+=$i; printf "%.0f %.0f", t, $5+$6 }' /proc/stat 2>/dev/null; }
+cpu_usage=""
+if [[ -r /proc/stat ]]; then
+    read -r cpu_t1 cpu_i1 <<<"$(cpu_snapshot)"
+    if [[ "$cpu_t1" =~ ^[0-9]+$ && "$cpu_i1" =~ ^[0-9]+$ ]] && sleep 0.2 2>/dev/null; then
+        read -r cpu_t2 cpu_i2 <<<"$(cpu_snapshot)"
+        if [[ "$cpu_t2" =~ ^[0-9]+$ && "$cpu_i2" =~ ^[0-9]+$ ]] && (( cpu_t2 > cpu_t1 )); then
+            cpu_usage=$(awk -v dt=$((cpu_t2-cpu_t1)) -v di=$((cpu_i2-cpu_i1)) \
+                'BEGIN{p=(dt-di)*100/dt; if(p<0)p=0; if(p>100)p=100; printf "%.1f", p}')
+        fi
+    fi
+fi
 
 memory_raw=$(awk '
     /^MemTotal:/     { total=$2 }
     /^MemAvailable:/ { available=$2 }
     END {
-        used=total-available
-        percent=(total > 0) ? used/total*100 : 0
-        printf "%.1f|%.1f|%.1f", used/1048576, total/1048576, percent
+        if (total > 0) {
+            used=total-available
+            percent=used/total*100
+            printf "%.1f|%.1f|%.1f", used/1048576, total/1048576, percent
+        }
     }
 ' /proc/meminfo 2>/dev/null)
-
+memory_used=""; memory_total=""; memory_percent=""
 if [[ -n "$memory_raw" ]]; then
     memory_used="${memory_raw%%|*}"
     memory_rest="${memory_raw#*|}"
     memory_total="${memory_rest%%|*}"
     memory_percent="${memory_raw##*|}"
-    printf -v memory_percent_text '%5s' "${memory_percent}%"
-    make_bar "$(bar_fill "$memory_percent")"
-    if (( BAR_CELLS > 6 )); then
-        memory_capacity="${memory_used}G/${memory_total}G"
-        # 10 格宽版：条与百分比之间留一个空格，容量再空两格。
-        memory_close="] "
-        memory_gap="  "
-    else
-        # 窄版同单位只留分母单位，省下的列位给条与百分比。
-        memory_capacity="${memory_used}/${memory_total}G"
-        memory_close="]"
-        memory_gap=" "
-    fi
-    memory_segments=("${TEXT}|[" "${BAR}|${BAR_FILLED}" "${TEXT}|${BAR_TRACK}${memory_close}" "${ACCENT}|${memory_percent_text}" "${ACCENT}|${memory_gap}${memory_capacity}")
-else
-    memory_segments=("${TEXT}|-")
 fi
 
 disk_percent=$(df -P / 2>/dev/null | awk 'NR == 2 {gsub(/%/, "", $5); print $5}')
-if [[ "$disk_percent" =~ ^[0-9]+$ ]]; then
-    disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s/%s", $3, $2}')
-    printf -v disk_percent_text '%5s' "${disk_percent}%"
-    make_bar "$(bar_fill "$disk_percent")"
-    if (( BAR_CELLS > 6 )); then disk_close="] "; disk_gap="  "; else disk_close="]"; disk_gap=" "; fi
-    disk_segments=("${TEXT}|[" "${BAR}|${BAR_FILLED}" "${TEXT}|${BAR_TRACK}${disk_close}" "${ACCENT}|${disk_percent_text}" "${ACCENT}|${disk_gap}${disk_usage}")
+disk_usage=""
+if [[ ! "$disk_percent" =~ ^[0-9]+$ ]]; then
+    disk_percent=""
 else
-    disk_segments=("${TEXT}|-")
+    disk_usage=$(df -Ph / 2>/dev/null | awk 'NR == 2 {printf "%s/%s", $3, $2}')
 fi
 
-# 运行时长：数字用资源强调色，单位用默认前景，显式退出粗体。
+# 已运行：数字加粗海蓝，单位冷灰。
 uptime_segments=()
 for uptime_part in "${uptime_parts[@]}"; do
     case "${uptime_part%%|*}" in
-        number) uptime_segments+=("${ACCENT}|${uptime_part#*|}") ;;
-        *) uptime_segments+=("${TEXT}|${uptime_part#*|}") ;;
+        number) uptime_segments+=("${NUM_WEL}|${uptime_part#*|}") ;;
+        *) uptime_segments+=("${UNIT_WEL}|${uptime_part#*|}") ;;
     esac
 done
 unset uptime_part
 
-# 标签列固定 7 列宽（中文 4 字 +3、CPU+4、已运行+1），值从第 8 列起，不留行首空格。
-# 7 列时 32 列终端里内存/根盘/负载仍能各占一行，只有超长型号在字段边界折开。
-uptime_plain=""
-for uptime_part in "${uptime_segments[@]}"; do uptime_plain+="${uptime_part#*|}"; done
-unset uptime_part
-printf '\n'
-if (( $(text_width "${hostname_value} ${system_value}") + 2 + 7 + $(text_width "$uptime_plain") <= COLS )); then
-    print_row 0 "" "${HOST}|${hostname_value}" "${TEXT}| ${system_value}" "${TEXT}|  " "${LABEL}|已运行 " "${uptime_segments[@]}"
-else
-    print_row 0 "" "${HOST}|${hostname_value}" "${TEXT}| ${system_value}"
-    print_row 7 "${LABEL}已运行${FG_RESET} " "${uptime_segments[@]}"
-fi
-print_row 7 "${LABEL}负载${FG_RESET}   " "${TEXT}|1/5/15分 " "${ACCENT}|${load_average}"
-print_row 7 "${LABEL}内存${FG_RESET}   " "${memory_segments[@]}"
-print_row 7 "${LABEL}根盘${FG_RESET}   " "${disk_segments[@]}"
-# CPU 数量放型号之前（虚拟/物理语义由 cpu_count_text 决定），没数量时不补空格。
+cpu_pct="-"; [[ -n "$cpu_usage" ]] && cpu_pct="${cpu_usage}%"
+mem_pct="-"; [[ -n "$memory_percent" ]] && mem_pct="${memory_percent}%"
+disk_pct="-"; [[ -n "$disk_percent" ]] && disk_pct="${disk_percent}%"
+
+cpu_cap="-"
 if [[ -n "$cpu_count_text" ]]; then
-    cpu_segments=("${TEXT}|${cpu_count_text}" "${TEXT}| ${cpu_model}")
-else
-    cpu_segments=("${TEXT}|${cpu_model}")
+    cpu_cap=$(printf '%s' "$cpu_count_text" | sed 's/^（//; s/）$//')
+elif [[ "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 )); then
+    cpu_cap="${cpu_count} vCPU"
 fi
-print_row 7 "${LABEL}CPU${FG_RESET}    " "${cpu_segments[@]}"
-# 内核与架构同行时留一个字段间空格；窄版折行时不带这个空格，避免多占一列。
-if (( 7 + $(text_width "$kernel") + 1 + $(text_width "（${architecture}）") <= COLS )); then
-    print_row 7 "${LABEL}内核${FG_RESET}   " "${TEXT}|${kernel}" "${TEXT}| （${architecture}）"
+mem_cap="-"
+[[ -n "$memory_total" ]] && mem_cap="${memory_used}G/${memory_total}G"
+disk_cap="-"; [[ -n "$disk_usage" ]] && disk_cap="$disk_usage"
+
+# 主机区：主机名自身作入口，已运行一行（数字/单位分段着色）；超宽按字符安全折行。
+zrow "${HOST_WEL}|${hostname_value}"
+zrow "${DEF_FG}|已运行 " "${uptime_segments[@]}"
+printf '\n'
+
+# 资源区：标签 | 条 | 百分比右齐 6 列 | 容量右对齐到同一个紧凑值列；
+# 值列宽度取三条容量中最长者，紧跟百分比组而不是贴面板右边；放不下时容量整段折到下一行右端。
+cap_w=0
+for cap in "$cpu_cap" "$mem_cap" "$disk_cap"; do
+    capw=$(text_width "$cap"); (( capw > cap_w )) && cap_w=$capw
+done
+unset cap
+# 百分比列宽动态取三项实际长度与 5 列的较大者，容量紧跟其后只隔 1 列。
+pct_w=5
+for pct in "$cpu_pct" "$mem_pct" "$disk_pct"; do
+    pctw=$(text_width "$pct"); (( pctw > pct_w )) && pct_w=$pctw
+done
+unset pct
+res_row(){
+    local lab="$1" pct="$2" barsgr="$3" fillsgr="$4" pctsgr="$5" cap="$6"
+    local -a segs=()
+    local base pad bar capfill
+    segs+=("${DEF_FG}|$(zfield "$lab" 4) ")
+    bar=$(zbar "$pct" "$barsgr" "$fillsgr")
+    segs+=("${bar%%|*}|${bar#*|}")
+    segs+=("${TEXT}| ")
+    pad=$(( pct_w - $(text_width "$pct") )); (( pad >= 0 )) || pad=0
+    segs+=("${pctsgr}|$(zpad "$pad")${pct}")
+    base=$(text_width "${segs[0]#*|}${segs[1]#*|}${segs[2]#*|}${segs[3]#*|}")
+    capfill=$(( cap_w - $(text_width "$cap") )); (( capfill >= 0 )) || capfill=0
+    if (( base + 1 + cap_w <= content_w )); then
+        zrow "${segs[@]}" "${INK_RES}|$(zpad 1)$(zpad "$capfill")${cap}"
+    else
+        zrow "${segs[@]}"
+        pad=$(( content_w - $(text_width "$cap") )); (( pad >= 0 )) || pad=0
+        zrow "${INK_RES}|$(zpad "$pad")${cap}"
+    fi
+}
+res_row "CPU" "$cpu_pct" "$BAR_CPU" "$FILL_CPU" "$PCT_CPU" "$cpu_cap"
+res_row "内存" "$mem_pct" "$BAR_MEM" "$FILL_MEM" "$PCT_MEM" "$mem_cap"
+res_row "硬盘" "$disk_pct" "$BAR_DISK" "$FILL_DISK" "$PCT_DISK" "$disk_cap"
+printf '\n'
+
+# 平台区：处理器只列型号与架构，内核单独暖金；系统名用主题蓝加粗、代号单独用钢蓝常规。
+plat_row(){ local lab="$1"; shift; local ZROW_INDENT=7; zrow "${DEF_FG}|$(zfield "$lab" 6) " "$@"; }
+plat_row "处理器" "${CPU_PLA}|${cpu_model} " "${MUTED_PLA}|${architecture}"
+if [[ -n "$system_codename" ]]; then
+    plat_row "系统" "${SYS_PLA}|${system_name} " "${MUTED_PLA}|(${system_codename})"
 else
-    print_row 7 "${LABEL}内核${FG_RESET}   " "${TEXT}|${kernel}" "${TEXT}|（${architecture}）"
+    plat_row "系统" "${SYS_PLA}|${system_name}"
 fi
+plat_row "内核" "${KERN_PLA}|${kernel}"
 
 SCRIPT
 }
