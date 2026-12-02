@@ -318,13 +318,15 @@ join_text(){ strip_ansi | tr -d '[:space:]'; }
 wide_raw=$(run_stable 80)
 wide_plain=$(printf '%s\n' "$wide_raw" | trim_rows)
 expected_system=$(awk -F= '/^NAME=/{n=$2; gsub(/^"|"$/, "", n)} /^VERSION_ID=/{v=$2; gsub(/^"|"$/, "", v)} /^VERSION_CODENAME=/{c=$2; gsub(/^"|"$/, "", c)} END{sub(/ GNU\/Linux$/, "", n); printf "%s %s", n, v; if (c != "") printf " (%s)", c}' /etc/os-release)
+expected_name=${expected_system%% *}
+expected_codename=""; [[ "$expected_system" == *' ('*')' ]] && { expected_codename=${expected_system##* (}; expected_codename=${expected_codename%)}; }
 assert_eq 'motd-stable-host' "$(printf '%s\n' "$wide_plain" | sed -n 1p)" "wide application band keeps the host"
 assert_eq '已运行 1天' "$(printf '%s\n' "$wide_plain" | sed -n 2p)" "uptime stays on its own aligned row"
 [[ "$(printf '%s\n' "$wide_plain" | sed -n 3p)" =~ ^CPU\ \ \[=*-{0,10}\]\ +[0-9.-]+%\ +16\ vCPU$ ]] || fail "CPU row must be tag | bar | percent | vCPU on one line: [$(printf '%s\n' "$wide_plain" | sed -n 3p)]"
 [[ "$(printf '%s\n' "$wide_plain" | sed -n 4p)" =~ ^内存\ \[=*-{0,10}\]\ +50\.0%\ +15\.6G/31\.2G$ ]] || fail "memory row must keep the 10 cell bar and right aligned capacity: [$(printf '%s\n' "$wide_plain" | sed -n 4p)]"
 [[ "$(printf '%s\n' "$wide_plain" | sed -n 5p)" =~ ^硬盘\ \[=*-{0,10}\]\ +75%\ +75G/100G$ ]] || fail "disk row must keep the 10 cell bar and right aligned capacity: [$(printf '%s\n' "$wide_plain" | sed -n 5p)]"
 assert_eq "处理器 AMD EPYC-Milan x86_64" "$(printf '%s\n' "$wide_plain" | sed -n 6p)" "processor row lists model and arch without core count"
-assert_eq "系统   Debian 13 (trixie)" "$(printf '%s\n' "$wide_plain" | sed -n 7p)" "system row keeps the release with its codename"
+assert_eq "系统   $expected_system" "$(printf '%s\n' "$wide_plain" | sed -n 7p)" "system row keeps the release with its codename"
 assert_eq "内核   $(uname -r)" "$(printf '%s\n' "$wide_plain" | sed -n 8p)" "kernel row keeps the running kernel"
 assert_eq 8 "$(printf '%s\n' "$wide_plain" | wc -l)" "wide panel keeps two host, three resource and three platform rows"
 # 三个首面板之间各一个整行空白；真实登录核会话前没有重复空行（登录区自己输出一个）。
@@ -383,9 +385,9 @@ assert_eq 0 "$(printf '%s\n' "$theme_raw" | grep -c '48;2' || true)" "payload mu
 [[ "$theme_raw" == *$'\033[7;22;32m='* ]] || fail "memory used cells must keep the green reverse fill"
 [[ "$theme_raw" == *$'\033[7;33m='* ]] || fail "disk used cells must keep the warm yellow reverse fill"
 [[ "$theme_raw" == *$'\033[22;36mAMD EPYC-Milan'* ]] || fail "CPU model must use the regular cyan accent"
-[[ "$theme_raw" == *$'\033[1;38;2;50;118;106mDebian 13'* ]] || fail "system name must use the muted blue-green accent"
+[[ "$theme_raw" == *$'\033[1;38;2;50;118;106m'"$expected_name"* ]] || fail "system name must use the muted blue-green accent"
 [[ "$theme_raw" == *$'\033[22;33m'"$(uname -r)"* ]] || fail "kernel must use the regular warm gold accent"
-[[ "$theme_raw" == *$'\033[22;39m(trixie)'* ]] || fail "codename must stay regular default foreground"
+[[ "$theme_raw" == *$'\033[22;39m('"$expected_codename"')'* ]] || fail "codename must stay regular default foreground"
 [[ "$theme_raw" == *$'\033[22;39mx86_64'* ]] || fail "architecture must stay regular default foreground"
 [[ "$(printf '%s\n' "$theme_raw" | grep -m1 '内存')" == *$'\033[1;39m'*"%"* ]] || fail "memory percentage must stay bold default foreground"
 [[ "$(printf '%s\n' "$theme_raw" | grep -m1 '硬盘')" == *$'\033[1;39m'*"%"* ]] || fail "disk percentage must stay bold default foreground"
@@ -415,7 +417,6 @@ for cols in 20 21 31 32 46 80; do
     joined=$(printf '%s' "$width_out" | join_text)
     [[ "$joined" == *"$expected_host"* ]] || fail "host lost at $cols columns"
     [[ "$joined" == *"16vCPU"* ]] || fail "virtual cpu count lost at $cols columns"
-    [[ "$joined" == *"$expected_host"* ]] || fail "host entry lost at $cols columns"
     [[ "$joined" != *"已接入"* ]] || fail "the old connection band must be gone at $cols columns"
     [[ "$joined" != *"负载"* ]] || fail "the load snapshot must not come back at $cols columns"
     [[ "$joined" == *"$(uname -r)"* ]] || fail "kernel lost at $cols columns"
@@ -440,7 +441,6 @@ for cols in 31 32 40 46 80; do
     joined=$(printf '%s' "$width_out" | join_text)
     [[ "$joined" == *"hkpkb-edge-node-singapore-01.internal.example.net"* ]] || fail "long hostname lost at $cols columns"
     [[ "$joined" == *"192vCPU"* ]] || fail "virtual cpu count lost at $cols columns"
-    [[ "$joined" == *"$expected_host"* ]] || fail "host entry lost at $cols columns"
     [[ "$joined" != *"已接入"* ]] || fail "the old connection band must be gone at $cols columns"
     [[ "$joined" != *"1/5/15分"* && "$joined" != *"负载"* ]] || fail "the load snapshot must not come back at $cols columns"
     [[ "$joined" == *"$(uname -r)"* ]] || fail "kernel lost at $cols columns"
@@ -538,7 +538,7 @@ empty_rows=$(printf '%s\n' "$empty_out" | trim_rows);
 empty_joined_early=$(printf '%s' "$empty_out" | join_text);
 empty_first=$(printf '%s\n' "$empty_rows" | sed -n 1p);
 [[ "$empty_first" == 'motd-empty-host' ]] || fail "hostname fallback must still open the host zone: [$empty_first]";
-[[ "$empty_joined_early" == *"资源CPU"* ]] || fail "payload lost the resource zone when lscpu is unavailable";
+[[ "$empty_joined_early" == *"CPU["* && "$empty_joined_early" == *"内存["* ]] || fail "payload lost the resource zone when lscpu is unavailable";
 empty_joined=$(printf '%s' "$empty_out" | join_text);
 [[ "$empty_joined" == *"内存"* && "$empty_joined" == *"硬盘"* && "$empty_joined" == *"系统"* && "$empty_joined" == *"内核"* ]] || fail "payload lost resource rows when lscpu and hostname are unavailable";
 [[ "$empty_rows" == *"$expected_system"* ]] || fail "release line must survive a missing hostname/lscpu";
