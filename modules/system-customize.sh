@@ -38,7 +38,7 @@ fi
 readonly MOTD_ETC_ROOT MOTD_STATE_DIR MOTD_LOCK_FILE MOTD_TRANSACTION_PARENT MOTD_TRUSTED_UID MOTD_TRUSTED_GID
 readonly MOTD_SCRIPT="$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
 readonly MOTD_SNAPSHOT_VERSION=1
-readonly MOTD_PAYLOAD_SHA256="8b208ba082838f384aadcc5ab0e15c262fa136aa1ba5ef159764d25af0071ffe"
+readonly MOTD_PAYLOAD_SHA256="c68dde054fe391b94d897efa161cafc3026b878605a4823e31713fcc7aa32228"
 readonly -a MOTD_TARGET_IDS=(motd issue issue_net custom_welcome uname motd_news)
 readonly -a MOTD_TARGET_PATHS=(
     "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/issue.net"
@@ -2085,9 +2085,14 @@ export LC_ALL=C
 
 motd_stdout_is_tty=false
 if [[ -t 1 ]]; then motd_stdout_is_tty=true; fi
+# PAM/run-parts 用 env -i 执行并重定向输出，既没有 COLUMNS 也不是 TTY。
+# 这条唯一判定同时决定紧凑条宽和是否按已知宽度铺行尾、切行。
+motd_width_known=true
+if [[ -z "${COLUMNS:-}" && "$motd_stdout_is_tty" != true ]]; then motd_width_known=false; fi
 motd_columns() {
     local value="${COLUMNS:-}" digits
-    # PAM/run-parts 用 env -i 执行并重定向输出，既没有 COLUMNS 也不是 TTY；
+    # 无可用列宽时只定 31 列紧凑条宽和收尾线，内容按逻辑字段行原样输出。
+    if [[ "$motd_width_known" != true ]]; then printf '31'; return; fi
     # 命令替换里的 stdout 是管道，TTY 状态必须在替换外判定后再交给本函数。
     if [[ ! "$value" =~ ^[0-9]+$ ]] && [[ "$motd_stdout_is_tty" == true ]] && command -v tput >/dev/null 2>&1; then
         value=$(tput cols 2>/dev/null) || value=""
@@ -2096,8 +2101,6 @@ motd_columns() {
     digits=${value#"${value%%[!0]*}"}
     [[ "$digits" =~ ^[0-9]{1,4}$ ]] || { printf '46'; return; }
     (( 10#$digits <= 1000 )) || { printf '46'; return; }
-    # SSH PAM/run-parts 没有客户端列宽：按 iPhone Termark 实测的 46 列兜底，
-    # 不假装收到了终端宽度；显式 COLUMNS 仍按调用方给出的列数排版。
     (( 10#$digits >= 20 )) || digits=20
     printf '%s' "$digits"
 }
@@ -2151,6 +2154,13 @@ zfield(){ printf '%s%s' "$1" "$(zpad $(( $2 - $(text_width "$1") )))"; }
 zrow(){
     local -a segs=("$@")
     local idx=0 count=${#segs[@]} sw avail cut head out curw first=1 limit indent use_indent
+    # 无宽度信息时不补行尾、不切行：整条逻辑字段原样输出，由终端按自己的宽度换行。
+    if [[ "$motd_width_known" != true ]]; then
+        out=""
+        for idx in "${!segs[@]}"; do out+="${segs[$idx]%%|*}${segs[$idx]#*|}"; done
+        printf '%s%s\n' "$out" "$RESET"
+        return
+    fi
     indent=$(( ${ZROW_INDENT:-0} ))
     (( content_w - indent >= 8 )) || indent=0
     while (( idx < count )) || (( first == 1 )); do
@@ -2617,7 +2627,7 @@ res_row(){
     segs+=("${pctsgr}|$(zpad "$pad")${pct}")
     base=$(text_width "${segs[0]#*|}${segs[1]#*|}${segs[2]#*|}${segs[3]#*|}")
     capfill=$(( cap_w - $(text_width "$cap") )); (( capfill >= 0 )) || capfill=0
-    if (( base + 1 + cap_w <= content_w )); then
+    if [[ "$motd_width_known" != true ]] || (( base + 1 + cap_w <= content_w )); then
         zrow "${segs[@]}" "${INK_RES}|$(zpad 1)$(zpad "$capfill")${cap}"
     else
         zrow "${segs[@]}"

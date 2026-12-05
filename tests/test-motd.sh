@@ -251,7 +251,7 @@ extract_payload "$ROOT_DIR/tools/setup-motd.sh">"$TEST_DIR/t";
 extract_payload "$ROOT_DIR/modules/system-customize.sh">"$TEST_DIR/m";
 cmp -s "$TEST_DIR/t" "$TEST_DIR/m"||fail payload;
 pass "MOTD payloads stay identical";
-assert_eq 8b208ba082838f384aadcc5ab0e15c262fa136aa1ba5ef159764d25af0071ffe "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
+assert_eq c68dde054fe391b94d897efa161cafc3026b878605a4823e31713fcc7aa32228 "$(sha256sum "$TEST_DIR/t"|awk '{print $1}')" "payload hash"
 
 # 版式断言统一用稳定夹具：固定 uptime/内存/根盘/CPU 采样/型号，避免宿主实时值改变断行位置。
 rm -rf "$TEST_DIR/bin-stable"
@@ -501,13 +501,20 @@ for cols in 31 32 40 80; do
     pass "payload keeps UTF-8 text intact at $cols columns"
 done
 
-# SSH PAM/run-parts 用 env -i 执行且没有 COLUMNS：兜底是 46 列（截图估算），不是旧的 40 列。
+# SSH PAM/run-parts 用 env -i 执行且没有 COLUMNS，stdout 是管道：
+# 无可用列宽时只按 31 列定紧凑条宽和收尾线，逻辑字段行原样输出，不铺行尾、不切行；
+# 宽屏右侧留白，真正长于终端的字段交给终端自己换行。
 pam_like=$(env -i PATH="$TEST_DIR/bin-cjk:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" bash "$TEST_DIR/t")
-pam_widest=$(printf '%s\n' "$pam_like" | widest_line)
-(( pam_widest > 0 )) || fail "PAM-like invocation rendered nothing"
-(( pam_widest <= 46 )) || fail "PAM-like invocation exceeds the 46 column fallback: $pam_widest"
-[[ "$pam_like" == *'内核'* ]] || fail "PAM-like invocation lost the kernel row"
-pass "PAM-like invocation without COLUMNS fits the 46 column fallback ($pam_widest)"
+pam_plain=$(printf '%s\n' "$pam_like" | strip_ansi)
+pam_host_row=$(printf '%s\n' "$pam_plain" | grep -m1 '香港边缘节点')
+assert_eq '香港边缘节点-零一号-生产环境-HKPK-EDGE-NODE-01' "$pam_host_row" "PAM-like invocation keeps the 46 column hostname on one logical row"
+pam_cpu_row=$(printf '%s\n' "$pam_plain" | grep -m1 '^CPU')
+[[ "$pam_cpu_row" =~ \[[-=]{6}\] ]] || fail "PAM-like invocation must keep the 6 cell bar"
+pam_mem_row=$(printf '%s\n' "$pam_plain" | grep -m1 '内存')
+[[ "$pam_mem_row" =~ [0-9.]+G/[0-9.]+G ]] || fail "PAM-like memory row lost its capacity"
+[[ "$pam_plain" == *'内核'* ]] || fail "PAM-like invocation lost the kernel row"
+! printf '%s\n' "$pam_plain" | sed '/^$/d' | grep -qE ' +$' || fail "PAM-like rows must not be padded to the panel"
+pass "PAM-like invocation without COLUMNS keeps logical rows unpadded"
 
 # 超长数字不能进入 10# 运算后回绕；无效或过大都回退 46。
 for cols in 12345678901234567890 0000012345678901234 99999 1001; do
@@ -1707,6 +1714,19 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     assert_eq 10 "$(printf '%s\n' "$login_time_prefix" | LC_ALL=C.UTF-8 wc -L)" "login timestamp starts after the field label column"
     assert_eq 10 "$(printf '%s\n' "$login_host_prefix" | LC_ALL=C.UTF-8 wc -L)" "login source starts after the same column"
     pass "IPv4/IPv6 time and source share one aligned login block"
+)
+(
+    # PAM 实际调用：env -i 环境、stdout 是管道、没有 COLUMNS，只有 PAM_USER。
+    # 登录字段行不铺行尾，收尾线仍按 31 列；字段本身完整输出。
+    root="$TEST_DIR/login-pam"; login_fixture "$root" '2026-12-01T03:25:52+08:00 203.0.113.7'
+    load_motd
+    pam_login=$(env -i PAM_USER=root PATH="$TEST_DIR/login-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" LSLOGINS_FIXTURE="$root/lslogins.out" bash "$TEST_DIR/t" --last-login 2>&1)
+    pam_login_plain=$(printf '%s' "$pam_login" | strip_ansi | sed '/^$/d')
+    assert_eq '上次登录  2026-12-01 03:25:52' "$(printf '%s\n' "$pam_login_plain" | sed -n 1p)" "PAM login keeps the full time field without padding"
+    assert_eq '来源 IP   203.0.113.7' "$(printf '%s\n' "$pam_login_plain" | sed -n 2p)" "PAM login keeps the full source field without padding"
+    assert_eq 31 "$(printf '%s\n' "$pam_login_plain" | sed -n 3p | LC_ALL=C.UTF-8 wc -L)" "PAM login rule stays 31 columns"
+    assert_eq 3 "$(printf '%s\n' "$pam_login_plain" | wc -l)" "PAM login prints two logical rows and one rule"
+    pass "PAM login keeps full fields without row padding"
 )
 (
     root="$TEST_DIR/login-hostname"; login_fixture "$root" '2026-12-01T03:25:52+08:00 build.example.internal'
