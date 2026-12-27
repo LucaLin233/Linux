@@ -33,7 +33,7 @@ for shard in motd push-worker push cloudflare other; do
     bash "$TEMP_DIR/tests/run.sh" "$shard" > "$TEMP_DIR/output" 2>&1
     cat "$CAPTURE" >> "$TEMP_DIR/union"
 done
-[[ "$(sort "$TEMP_DIR/union")" == "$all" ]]
+[[ "$(LC_ALL=C sort "$TEMP_DIR/union")" == "$all" ]]
 for args in invalid extra; do
     : > "$CAPTURE"
     rc=0
@@ -66,6 +66,24 @@ plan_shards=$(printf '%s\n' "$plan_output" | sed -n 's/^shards=//p')
 plan_suites=$(printf '%s\n' "$plan_output" | sed -n 's/^suites=//p')
 [[ "$plan_shards" == '["push-worker","push"]' ]] || { printf '%s\n' "$plan_output"; exit 1; }
 [[ "$plan_suites" == '["test-push-worker-registration.sh","test-push.sh"]' ]] || { printf '%s\n' "$plan_output"; exit 1; }
+(
+    # shellcheck source=/dev/null
+    source "$TEMP_DIR/tests/run.sh"
+    legal_suites=(test-cloudflare-tunnel.sh test-push.sh)
+    legal_shards=(push cloudflare)
+    validate_plan selected legal_suites legal_shards || exit 1
+    missing_shard_shards=(push)
+    if validate_plan selected legal_suites missing_shard_shards >/dev/null 2>&1; then
+        printf 'validate_plan accepted missing shard.\n' >&2
+        exit 1
+    fi
+    fake_full_suites=(test-cloudflare-tunnel.sh)
+    fake_full_shards=(cloudflare)
+    if validate_plan full fake_full_suites fake_full_shards >/dev/null 2>&1; then
+        printf 'validate_plan accepted partial full plan.\n' >&2
+        exit 1
+    fi
+)
 : > "$CAPTURE"
 DIFF_FAIL=1 TEST_SELECTED_SUITES=$plan_suites bash "$TEMP_DIR/tests/run.sh" push-worker > "$TEMP_DIR/output" 2>&1
 [[ "$(cat "$CAPTURE")" == test-push-worker-registration.sh ]] || { cat "$TEMP_DIR/output"; exit 1; }

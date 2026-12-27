@@ -7,11 +7,10 @@ declare -ar SHARD_ORDER=(motd push-worker push cloudflare other)
 declare -a cleanup_files=()
 cleanup_files_on_exit() {
     local file
-    for file in "${cleanup_files[@]:-}"; do
-        [[ -n "$file" ]] && rm -f -- "$file"
+    for file in "${cleanup_files[@]}"; do
+        rm -f -- "$file"
     done
 }
-trap cleanup_files_on_exit EXIT
 
 shard_of_suite() {
     case "$1" in
@@ -55,6 +54,104 @@ select_changed_path() {
             fi ;;
         *) full=true ;;
     esac
+}
+
+enumerate_suites() {
+    local LC_ALL=C
+    local -n out_suites=$1
+    local test_file
+    out_suites=()
+    for test_file in "$ROOT_DIR"/tests/test-*.sh; do
+        [[ -f "$test_file" ]] || continue
+        out_suites+=("$(basename "$test_file")")
+    done
+}
+
+validate_plan() {
+    local mode=$1
+    local -n suites_ref=$2 shards_ref=$3
+    local -a actual_suites=() expected_shards=()
+    local -A seen_suites=() used_shards=()
+    local suite shard i
+
+    case "$mode" in
+        docs)
+            if (( ${#suites_ref[@]} != 0 || ${#shards_ref[@]} != 0 )); then
+                printf 'Invalid plan: docs mode must have empty suites and shards.\n' >&2
+                return 1
+            fi
+            return 0
+            ;;
+        selected|full) ;;
+        *)
+            printf 'Invalid plan mode: %s\n' "$mode" >&2
+            return 1
+            ;;
+    esac
+
+    enumerate_suites actual_suites
+    if (( ${#actual_suites[@]} == 0 )); then
+        printf 'Invalid plan: no suites found in checkout.\n' >&2
+        return 1
+    fi
+    if (( ${#suites_ref[@]} == 0 )); then
+        printf 'Invalid plan: %s mode requires suites.\n' "$mode" >&2
+        return 1
+    fi
+    for suite in "${suites_ref[@]}"; do
+        case "$suite" in
+            test-*.sh) ;;
+            *)
+                printf 'Invalid plan: invalid suite name: %s\n' "$suite" >&2
+                return 1
+                ;;
+        esac
+        if [[ "$suite" == */* || ! -f "$ROOT_DIR/tests/$suite" ]]; then
+            printf 'Invalid plan: unknown suite: %s\n' "$suite" >&2
+            return 1
+        fi
+        if [[ -n "${seen_suites[$suite]:-}" ]]; then
+            printf 'Invalid plan: duplicate suite: %s\n' "$suite" >&2
+            return 1
+        fi
+        seen_suites["$suite"]=1
+        shard=$(shard_of_suite "$suite")
+        if [[ -z "$shard" ]]; then
+            printf 'Invalid plan: suite has no shard: %s\n' "$suite" >&2
+            return 1
+        fi
+        used_shards["$shard"]=1
+    done
+
+    if [[ "$mode" == full ]]; then
+        if (( ${#suites_ref[@]} != ${#actual_suites[@]} )); then
+            printf 'Invalid plan: full mode must include every suite.\n' >&2
+            return 1
+        fi
+        for suite in "${actual_suites[@]}"; do
+            if [[ -z "${seen_suites[$suite]:-}" ]]; then
+                printf 'Invalid plan: full mode missing suite: %s\n' "$suite" >&2
+                return 1
+            fi
+        done
+    fi
+
+    for shard in "${SHARD_ORDER[@]}"; do
+        if [[ -n "${used_shards[$shard]:-}" ]]; then
+            expected_shards+=("$shard")
+        fi
+    done
+    if (( ${#shards_ref[@]} != ${#expected_shards[@]} )); then
+        printf 'Invalid plan: shards do not match suites.\n' >&2
+        return 1
+    fi
+    for i in "${!expected_shards[@]}"; do
+        if [[ "${shards_ref[$i]}" != "${expected_shards[$i]}" ]]; then
+            printf 'Invalid plan: shards do not match suites.\n' >&2
+            return 1
+        fi
+    done
+    return 0
 }
 
 plan_suites() {
@@ -116,10 +213,7 @@ plan_suites() {
         mode=full
     fi
 
-    for test_file in "$ROOT_DIR"/tests/test-*.sh; do
-        [[ -f "$test_file" ]] || continue
-        all_suites+=("$(basename "$test_file")")
-    done
+    enumerate_suites all_suites
 
     if [[ "$mode" == full ]]; then
         chosen_suites=("${all_suites[@]}")
@@ -162,6 +256,10 @@ plan_suites() {
         fi
     done
 
+    if ! validate_plan "$mode" chosen_suites plan_shards; then
+        exit 2
+    fi
+
     if ! command -v jq >/dev/null 2>&1; then
         printf 'jq is required for plan output.\n' >&2
         exit 2
@@ -181,6 +279,12 @@ plan_suites() {
     printf 'shards=%s\n' "$shards_json"
     printf 'suites=%s\n' "$suites_json"
 }
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
+trap cleanup_files_on_exit EXIT
 
 if [[ "${1:-}" == plan ]]; then
     if (( $# > 4 )); then
@@ -247,8 +351,10 @@ fi
 printf 'Test selection: full=%s\n' "$full"
 
 plan=()
-for test_file in "$ROOT_DIR"/tests/test-*.sh; do
-    test_name=$(basename "$test_file")
+all_suites=()
+enumerate_suites all_suites
+for test_name in "${all_suites[@]}"; do
+    test_file="$ROOT_DIR/tests/$test_name"
     if [[ "$full" != true && -z "${selected[${test_name}]:-}" ]]; then
         printf 'SKIP: %s (unaffected by PR diff)\n' "$test_name"
         continue
