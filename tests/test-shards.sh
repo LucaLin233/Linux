@@ -7,7 +7,7 @@ trap 'rm -rf "$TEMP_DIR"' EXIT
 mkdir -p "$TEMP_DIR/tests" "$TEMP_DIR/bin"
 cp "$ROOT_DIR/tests/run.sh" "$TEMP_DIR/tests/run.sh"
 export CAPTURE="$TEMP_DIR/capture" GITHUB_STEP_SUMMARY="$TEMP_DIR/summary"
-unset TEST_BASE_SHA TEST_HEAD_SHA
+unset TEST_BASE_SHA TEST_HEAD_SHA TEST_SELECTED_SUITES
 for name in cloudflare-tunnel motd push push-worker-registration new-suite; do
     printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s" >> "$CAPTURE"\n' "test-$name.sh" > "$TEMP_DIR/tests/test-$name.sh"
 done
@@ -60,6 +60,24 @@ check test-push.sh push
 check test-push-worker-registration.sh push-worker
 DIFF_FAIL=1 check test-motd.sh motd
 DIFF_FAIL=1 check test-new-suite.sh other
+# plan output and selected execution agree without a second diff.
+plan_output=$(bash "$TEMP_DIR/tests/run.sh" plan pull_request base head 2>/dev/null)
+plan_shards=$(printf '%s\n' "$plan_output" | sed -n 's/^shards=//p')
+plan_suites=$(printf '%s\n' "$plan_output" | sed -n 's/^suites=//p')
+[[ "$plan_shards" == '["push-worker","push"]' ]] || { printf '%s\n' "$plan_output"; exit 1; }
+[[ "$plan_suites" == '["test-push-worker-registration.sh","test-push.sh"]' ]] || { printf '%s\n' "$plan_output"; exit 1; }
+: > "$CAPTURE"
+DIFF_FAIL=1 TEST_SELECTED_SUITES=$plan_suites bash "$TEMP_DIR/tests/run.sh" push-worker > "$TEMP_DIR/output" 2>&1
+[[ "$(cat "$CAPTURE")" == test-push-worker-registration.sh ]] || { cat "$TEMP_DIR/output"; exit 1; }
+: > "$CAPTURE"
+DIFF_FAIL=1 TEST_SELECTED_SUITES=$plan_suites bash "$TEMP_DIR/tests/run.sh" push > "$TEMP_DIR/output" 2>&1
+[[ "$(cat "$CAPTURE")" == test-push.sh ]] || { cat "$TEMP_DIR/output"; exit 1; }
+for shard in motd cloudflare other; do
+    : > "$CAPTURE"
+    rc=0
+    DIFF_FAIL=1 TEST_SELECTED_SUITES=$plan_suites bash "$TEMP_DIR/tests/run.sh" "$shard" > "$TEMP_DIR/output" 2>&1 || rc=$?
+    [[ "$rc" == 1 && ! -s "$CAPTURE" ]] || { cat "$TEMP_DIR/output"; exit 1; }
+done
 # Child errexit and failure propagation must survive sharding.
 printf '#!/usr/bin/env bash\nset -e\nfalse\nprintf unexpected >> "$CAPTURE"\n' > "$TEMP_DIR/tests/test-push-worker-registration.sh"
 : > "$CAPTURE"

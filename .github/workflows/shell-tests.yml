@@ -9,12 +9,80 @@ permissions:
   contents: read
 
 concurrency:
-  group: shell-tests-${{ github.workflow }}-${{ github.ref }}
+  group: shell-tests-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan test selection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      shards: ${{ steps.plan.outputs.shards }}
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify plan dependencies
+        run: |
+          command -v git
+          git --version
+          command -v jq
+          jq --version
+
+      - name: Check README requirements
+        run: bash tests/check-readme.sh
+
+      - name: Plan test selection
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request)
+              event=pull_request
+              from=$PR_BASE_SHA
+              to=$PR_HEAD_SHA
+              ;;
+            push)
+              event=push
+              from=$PUSH_BEFORE_SHA
+              to=$PUSH_AFTER_SHA
+              ;;
+            *)
+              event=unknown
+              from=
+              to=
+              ;;
+          esac
+          output=$(bash tests/run.sh plan "$event" "$from" "$to")
+          printf '%s\n' "$output"
+          mode=$(printf '%s\n' "$output" | sed -n 's/^mode=//p')
+          shards=$(printf '%s\n' "$output" | sed -n 's/^shards=//p')
+          suites=$(printf '%s\n' "$output" | sed -n 's/^suites=//p')
+          case "$mode" in
+            docs|selected|full) ;;
+            *) printf 'Invalid plan mode: %s\n' "$mode" >&2; exit 1 ;;
+          esac
+          printf '%s' "$shards" | jq -e 'type == "array"' >/dev/null
+          printf '%s' "$suites" | jq -e 'type == "array"' >/dev/null
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          printf 'shards=%s\n' "$shards" >> "$GITHUB_OUTPUT"
+          printf 'suites=%s\n' "$suites" >> "$GITHUB_OUTPUT"
+
   lint:
     name: ShellCheck
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.mode != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -57,6 +125,8 @@ jobs:
   # mask a test-group defect; the required check aggregates both jobs.
   lint-tests:
     name: ShellCheck (tests)
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.mode != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -93,27 +163,30 @@ jobs:
 
   ubuntu-tests:
     name: Ubuntu 24.04 / ${{ matrix.shard }}
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.mode != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # One job per heavy suite; every other suite shares `other`.
-        shard: [motd, push-worker, push, cloudflare, other]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Verify test dependencies
         run: |
           command -v jq
+          jq --version
           command -v ip
           command -v rsync
           command -v ssh
 
       - name: Verify checkout and real Git selection
+        if: ${{ matrix.shard == fromJSON(needs.plan.outputs.shards)[0] }}
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -123,34 +196,36 @@ jobs:
 
       - name: Run tests
         env:
-          TEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          TEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TEST_SELECTED_SUITES: ${{ needs.plan.outputs.suites }}
           TEST_SHARD: ${{ matrix.shard }}
         run: bash tests/run.sh "$TEST_SHARD"
 
   debian-tests:
     name: Debian 13 / ${{ matrix.shard }}
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.mode != 'docs' }}
     runs-on: ubuntu-24.04
     container: debian:13-slim
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # One job per heavy suite; every other suite shares `other`.
-        shard: [motd, push-worker, push, cloudflare, other]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - name: Install test dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates git iproute2 jq openssh-client rsync
+          jq --version
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Verify checkout and real Git selection
+        if: ${{ matrix.shard == fromJSON(needs.plan.outputs.shards)[0] }}
         shell: bash
         run: |
           # Checkout uses a temporary HOME; trust only this job's workspace.
@@ -160,13 +235,12 @@ jobs:
           bash tests/test-selection-git.sh
 
       - name: Check Bash syntax
-        if: matrix.shard == 'other'
+        if: ${{ matrix.shard == fromJSON(needs.plan.outputs.shards)[0] }}
         run: find . -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
 
       - name: Run tests
         env:
-          TEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          TEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TEST_SELECTED_SUITES: ${{ needs.plan.outputs.suites }}
           TEST_SHARD: ${{ matrix.shard }}
         run: bash tests/run.sh "$TEST_SHARD"
 
@@ -174,28 +248,67 @@ jobs:
   ubuntu:
     name: Ubuntu 24.04 lint and tests
     if: ${{ always() }}
-    needs: [lint, lint-tests, ubuntu-tests]
+    needs: [plan, lint, lint-tests, ubuntu-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require both lint jobs and every Ubuntu shard
+      - name: Require plan, both lint jobs and every Ubuntu shard
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          SUITES: ${{ needs.plan.outputs.suites }}
           LINT_RESULT: ${{ needs.lint.result }}
           LINT_TESTS_RESULT: ${{ needs.lint-tests.result }}
           TEST_RESULT: ${{ needs.ubuntu-tests.result }}
-        run: >-
-          test "$LINT_RESULT" = success &&
-          test "$LINT_TESTS_RESULT" = success &&
-          test "$TEST_RESULT" = success
+        run: |
+          set -euo pipefail
+          test "$PLAN_RESULT" = success
+          case "$MODE" in
+            docs)
+              test "$LINT_RESULT" = skipped
+              test "$LINT_TESTS_RESULT" = skipped
+              test "$TEST_RESULT" = skipped
+              jq -e 'type == "array" and length == 0' <<<"$SHARDS" >/dev/null
+              jq -e 'type == "array" and length == 0' <<<"$SUITES" >/dev/null
+              ;;
+            selected|full)
+              test "$LINT_RESULT" = success
+              test "$LINT_TESTS_RESULT" = success
+              test "$TEST_RESULT" = success
+              jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0) and ((unique | length) == length)' <<<"$SHARDS" >/dev/null
+              jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<<"$SUITES" >/dev/null
+              ;;
+            *) exit 1 ;;
+          esac
 
   debian-13:
     name: Debian 13 tests
     if: ${{ always() }}
-    needs: [debian-tests]
+    needs: [plan, debian-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require every Debian shard
+      - name: Require plan and every Debian shard
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          SUITES: ${{ needs.plan.outputs.suites }}
           TEST_RESULT: ${{ needs.debian-tests.result }}
-        run: test "$TEST_RESULT" = success
+        run: |
+          set -euo pipefail
+          test "$PLAN_RESULT" = success
+          case "$MODE" in
+            docs)
+              test "$TEST_RESULT" = skipped
+              jq -e 'type == "array" and length == 0' <<<"$SHARDS" >/dev/null
+              jq -e 'type == "array" and length == 0' <<<"$SUITES" >/dev/null
+              ;;
+            selected|full)
+              test "$TEST_RESULT" = success
+              jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0) and ((unique | length) == length)' <<<"$SHARDS" >/dev/null
+              jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<<"$SUITES" >/dev/null
+              ;;
+            *) exit 1 ;;
+          esac
