@@ -2462,13 +2462,6 @@ EOF
     assert_fail "legacy list foo+bar is not a regex quantifier" xanmod_source_matches_codename "$list" foo+bar
 )
 
-grep -Fq '只读规划' "$ROOT_DIR/README.md" || fail "README omits read-only XanMod planning"
-pass "README documents read-only planning before authorization"
-grep -Fq 'root:root' "$ROOT_DIR/README.md" || fail "README omits production owner requirements"
-pass "README documents production owner requirements"
-grep -Fq 'SIGKILL' "$ROOT_DIR/README.md" || fail "README omits unhandleable SIGKILL risk"
-pass "README documents SIGKILL limitation"
-grep -Fq '不会自动卸载任何内核包' "$ROOT_DIR/README.md" || fail "README omits partial install warning"
-pass "README documents no automatic kernel removal"
+bash "$ROOT_DIR/tests/check-readme.sh"
 
 printf 'All XanMod tests passed.\n'
