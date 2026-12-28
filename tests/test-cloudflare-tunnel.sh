@@ -18,7 +18,8 @@ assert_same() { cmp -s -- "$1" "$2" || fail "$3"; }
 assert_absent() { [[ ! -e "$1" && ! -L "$1" ]] || fail "$2"; }
 
 make_fake_commands() {
-    local bin="$1"
+    local bin="$1" TIMEFORMAT="PERF:cloudflare_fake_commands seconds=%R"
+    { time {
     mkdir -p "$bin"
     cat > "$bin/curl" <<'FAKE'
 #!/usr/bin/env bash
@@ -108,9 +109,12 @@ fi
 exit 0
 FAKE
     chmod 0755 "$bin"/*
+    }; }
 }
 
 new_case() {
+    local TIMEFORMAT="PERF:cloudflare_new_case seconds=%R"
+    { time {
     CASE_DIR="$TEST_DIR/case"
     rm -rf "$CASE_DIR"
     mkdir -p "$CASE_DIR"
@@ -149,6 +153,7 @@ new_case() {
         SCRIPT_SOURCED=1
     fi
     init_runtime_config
+    }; }
 }
 
 set_old_generation() {
@@ -186,6 +191,8 @@ run_failure_case() {
 ORIGINAL_PATH=$PATH
 
 
+TIMEFORMAT="PERF:cloudflare_source_matrix seconds=%R"
+time {
 new_case
 before=$(find "$CASE_DIR/root" -mindepth 1 -printf '%P %y %m\n' | sort)
 repository_source_content > "$CASE_DIR/source-output"
@@ -261,7 +268,10 @@ pass "ordinary source independent subprocess preserves full shell contract"
 CLOUDFLARED_TEST_INTERNALS=1 bash -c 'source "$1"; declare -F configure_repository >/dev/null' _ \
     "$ROOT_DIR/tools/cloudflare_tunnel.sh" || fail "internal source mode unavailable"
 pass "explicit internal source mode exposes test functions"
+}
 
+TIMEFORMAT="PERF:cloudflare_repository_matrix seconds=%R"
+time {
 new_case
 configure_repository || fail "configure before real uninstall failed"
 require_root() { :; }
@@ -681,7 +691,10 @@ find "$CLOUDFLARED_STATE_DIR" -maxdepth 1 -type d -name 'uninstall-*' -print -qu
     fail "managed source backup missing"
 [[ ! -d "$CLOUDFLARED_STATE_DIR.lock" ]] || fail "managed repository removal left lock"
 pass "configure then real repository uninstall removes source and preserves keyring"
+}
 
+TIMEFORMAT="PERF:cloudflare_signal_recovery_matrix seconds=%R"
+time {
 # The uninstall signal matrix is 39 independent cases (3 signals x 13 phases),
 # each building its own fixture, run in HUP, INT, TERM order.
 uninstall_signal_phase_cases() {
@@ -1747,7 +1760,10 @@ for dependency_fault in update install; do
     ) > "$TEST_DIR/dependency-$dependency_fault.log" 2>&1 || { cat "$TEST_DIR/dependency-$dependency_fault.log"; fail "dependency $dependency_fault"; }
     pass "missing flock $dependency_fault failure stops updater after recorded repository commit"
 done
+}
 
+TIMEFORMAT="PERF:cloudflare_purge_entrypoint_matrix seconds=%R"
+time {
 entrypoint_output=$(bash -c "$(cat "$ROOT_DIR/tools/cloudflare_tunnel.sh")" cloudflare_tunnel.sh help)
 grep -Fq 'cloudflare_tunnel.sh install' <<< "$entrypoint_output" || fail "bash -c entrypoint broken"
 pass "bash -c entrypoint remains compatible"
@@ -1827,5 +1843,5 @@ pass "failed managed uninstall leaves configuration in place"
     [[ "$start_attempted" == true ]] || fail "existing cloudflared service start was not attempted"
 )
 pass "failure to start the existing cloudflared service propagates"
-
+}
 printf 'All cloudflare wrapper tests passed. PASS=%d\n' "$pass_count"

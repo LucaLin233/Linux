@@ -25,10 +25,12 @@ pass "$l";
 extract_payload(){ awk '/install -m 0755 \/dev\/stdin .*<<.SCRIPT./{c=1;next}c&&$0=="SCRIPT"{exit}c{print}' "$1";
 }
 load_motd() {
-    . "$ROOT_DIR/tools/setup-motd.sh"
+    local TIMEFORMAT="PERF:motd_load seconds=%R"
+    { time { . "$ROOT_DIR/tools/setup-motd.sh"; }; }
 }
 
-create_fixture(){ local r="$1" e
+create_fixture(){ local r="$1" e TIMEFORMAT="PERF:motd_fixture seconds=%R"
+{ time {
  e="$r/e";
 e+="tc";
 mkdir -m700 "$r" "$e" "$e/update-motd.d" "$r/lock";
@@ -40,6 +42,7 @@ printf old>"$e/update-motd.d/00-custom-welcome";
 chmod 700 "$e/update-motd.d/00-custom-welcome";
 printf uname>"$e/update-motd.d/10-uname";
 chmod 754 "$e/update-motd.d/10-uname";
+}; }
 }
 export_paths(){ local r="$1" e
  e="$r/e";
@@ -313,6 +316,8 @@ widest_line(){
 join_text(){ strip_ansi | tr -d '[:space:]'; }
 
 
+TIMEFORMAT="PERF:motd_layout seconds=%R"
+time {
 # 四区版式：去掉左列标签，正文从第一列起，行尾用默认底补齐到同一面板宽；
 # 三个首面板（主机/资源/平台）之间各留一个整行。
 wide_raw=$(run_stable 80)
@@ -568,6 +573,10 @@ empty_joined=$(printf '%s' "$empty_out" | join_text);
 [[ "$empty_rows" == *"$expected_system"* ]] || fail "release line must survive a missing hostname/lscpu";
 [[ "$empty_joined" != *"（）"* ]] || fail "payload printed empty parentheses";
 pass "payload falls back when CPU metadata and hostname are unavailable"
+}
+
+TIMEFORMAT="PERF:motd_transaction_matrix seconds=%R"
+time {
 (
  r="$TEST_DIR/source";
 mkdir -m700 "$r" "$r/lock";
@@ -1409,7 +1418,11 @@ done
     if grep -Eq "stat .*%F|regular file|regular empty file|symbolic link" "$transaction_block"; then fail "MOTD transaction depends on localized stat type text"; fi
     pass "MOTD transaction avoids localized stat type text"
 )
+}
 
+TIMEFORMAT="PERF:motd_recovery_matrix seconds=%R"
+time {
+# Localized restore, dependency preflight, noop/group rollback, legacy and cleanup matrices.
 (
     root="$TEST_DIR/locale-types"; create_fixture "$root"; export_paths "$root"
     printf outside > "$root/outside"; rm -f "$MOTD_ETC_ROOT/issue"; ln -s "$root/outside" "$MOTD_ETC_ROOT/issue"
@@ -1575,6 +1588,10 @@ for rollback_impl in tool module; do
 done
 
 
+}
+
+TIMEFORMAT="PERF:motd_login_matrix seconds=%R"
+time {
 # === 中文上次登录 hook（--last-login、PAM 插入、单一 sshd drop-in）===
 # 全部在合成 fixture 内，不读真实 lastlog、不碰现役服务。
 mkdir "$TEST_DIR/login-bin"
@@ -1906,4 +1923,5 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     assert_eq original "$(cat "$MOTD_ETC_ROOT/motd")" "legacy snapshot restore keeps working"
     pass "legacy snapshot without hook state restores cleanly"
 )
+}
 printf 'All MOTD rollback final validation tests passed.\n'
