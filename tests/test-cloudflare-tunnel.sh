@@ -1149,12 +1149,24 @@ for restore_id in auto_update_script auto_update_service auto_update_timer sourc
     pass "restore failure $restore_id continues remaining five targets and preserves original evidence"
 done
 
+repository_template="$TEST_DIR/configured-repository-template"
+(
+    new_case
+    configure_repository || exit 1
+    cp -a "$CASE_DIR" "$repository_template" || exit 1
+) || fail "configured repository template"
+restore_configured_repository() {
+    rm -rf "$CASE_DIR" || return 1
+    cp -a "$repository_template" "$CASE_DIR" || return 1
+    init_runtime_config
+}
+
 for target_id in auto_update_script auto_update_service auto_update_timer source current legacy_marker; do
     for bad_metadata in mode owner gid symlink directory fifo; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "metadata configure"
+            restore_configured_repository || fail "metadata configure"
             mkdir -p "$(dirname "$AUTO_UPDATE_SCRIPT")" "$(dirname "$AUTO_UPDATE_SERVICE")"
             write_auto_update_files || fail "metadata auto update"
             printf managed > "$STATE_DIR/repository-managed"
@@ -1202,7 +1214,7 @@ for creation_phase in before-create-marker before-create-manifest-stage before-c
         (
             new_case
             trap - EXIT
-            configure_repository || fail "creation configure"
+            restore_configured_repository || fail "creation configure"
             printf payload > "$CASE_DIR/payload"
             chmod 0600 "$CASE_DIR/payload"
             rc=0
@@ -1287,7 +1299,7 @@ for capture_file in old-key old-source old-current; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "capture fixture"
+            restore_configured_repository || fail "capture fixture"
             for object in "$KEYRING" "$SOURCE_FILE" "$REPOSITORY_STATE_DIR/current"; do
                 cp -p "$object" "$CASE_DIR/$(basename "$object").before"
             done
@@ -1391,7 +1403,7 @@ for restore_object in key source current; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "restore fixture"
+            restore_configured_repository || fail "restore fixture"
             begin_repository_transaction || fail "restore transaction"
             snapshot=$REPOSITORY_TRANSACTION_DIR
             printf historical > "$REPOSITORY_STATE_DIR/current.rollback"

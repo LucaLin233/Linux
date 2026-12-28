@@ -186,12 +186,19 @@ motd_run_locked_operation install
 CHILD
 chmod 0700 "$TEST_DIR/building-signal-child.sh"
 run_rollback_damage_cases() {
-    local rollback_impl=$1 rollback_damage root
-    for rollback_damage in motd-content issue-mode custom-inode absent-regular absent-symlink absent-fifo symlink-target; do
+    local rollback_impl=$1 rollback_damage root template
+    template="$TEST_DIR/rollback-damage-template-$rollback_impl"
     (
-        root="$TEST_DIR/rollback-final-$rollback_impl-$rollback_damage"; create_fixture "$root"; export_paths "$root"
+        create_fixture "$template"; export_paths "$template"
         if [[ "$rollback_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
+    ) || fail "rollback damage $rollback_impl template"
+    for rollback_damage in motd-content issue-mode custom-inode absent-regular absent-symlink absent-fifo symlink-target; do
+    (
+        root="$TEST_DIR/rollback-final-$rollback_impl-$rollback_damage"
+        cp -a "$template" "$root" || fail "rollback damage $rollback_impl $rollback_damage template restore"
+        export_paths "$root"
+        if [[ "$rollback_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         case "$rollback_damage" in
             motd-content) printf 'pre-run-motd\n' > "$MOTD_ETC_ROOT/motd" ;;
             issue-mode) chmod 0600 "$MOTD_ETC_ROOT/issue" ;;
@@ -1480,12 +1487,19 @@ for noop_impl in tool module; do
 done
 
 for noop_impl in tool module; do
-    for noop_change in regular-content regular-mode regular-inode regular-symlink symlink-target absent-regular; do
+    template="$TEST_DIR/noop-unknown-template-$noop_impl"
     (
-        root="$TEST_DIR/noop-unknown-$noop_impl-$noop_change"; create_fixture "$root"; export_paths "$root"
+        create_fixture "$template"; export_paths "$template"
         printf '# linux-setup:managed-motd\n' > "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"; chmod 0755 "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
         if [[ "$noop_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
+    ) || fail "noop unknown $noop_impl template"
+    for noop_change in regular-content regular-mode regular-inode regular-symlink symlink-target absent-regular; do
+    (
+        root="$TEST_DIR/noop-unknown-$noop_impl-$noop_change"
+        cp -a "$template" "$root" || fail "noop unknown $noop_impl $noop_change template restore"
+        export_paths "$root"
+        if [[ "$noop_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         case "$noop_change" in regular-content|regular-symlink) target_id=motd ;; regular-mode) target_id=issue ;; regular-inode) target_id=custom_welcome ;; symlink-target) target_id="uname"; rm -f "${MOTD_PATH_BY_ID[$target_id]}"; ln -s "$root/link-one" "${MOTD_PATH_BY_ID[$target_id]}" ;; absent-regular) target_id=motd_news ;; esac
         before=$(target_hash "$root")
         motd_target_commit_hook() { local id="$2" path="$3" replacement; [[ "$id" == "$target_id" ]] || return 0; case "$noop_change" in regular-content) printf changed > "$path" ;; regular-mode) chmod 0600 "$path" ;; regular-inode) replacement="${path}.replacement"; cp "$path" "$replacement"; chmod 0755 "$replacement"; mv -Tf "$replacement" "$path" ;; regular-symlink) rm -f "$path"; ln -s "$root/other" "$path" ;; symlink-target) rm -f "$path"; ln -s "$root/link-two" "$path" ;; absent-regular) printf created > "$path"; chmod 0755 "$path" ;; esac; return 0; }
