@@ -111,17 +111,24 @@ FAKE
 }
 
 new_case() {
+    local template="${1:-}"
     CASE_DIR="$TEST_DIR/case"
     rm -rf "$CASE_DIR"
-    mkdir -p "$CASE_DIR"
+    if [[ -n "$template" ]]; then
+        cp -a "$template" "$CASE_DIR" || fail "copy fixture template $template"
+    else
+        mkdir -p "$CASE_DIR"
+    fi
     export CASE_DIR FAKE_LOG="$CASE_DIR/fake.log"
     : > "$FAKE_LOG"
-    mkdir -p "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc/apt/sources.list.d" \
-        "$CASE_DIR/root/var/lib"
-    chmod 0755 "$CASE_DIR/root" "$CASE_DIR/root/usr" "$CASE_DIR/root/usr/share" \
-        "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc" "$CASE_DIR/root/etc/apt" \
-        "$CASE_DIR/root/etc/apt/sources.list.d" "$CASE_DIR/root/var" "$CASE_DIR/root/var/lib"
-    make_fake_commands "$CASE_DIR/bin"
+    if [[ -z "$template" ]]; then
+        mkdir -p "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc/apt/sources.list.d" \
+            "$CASE_DIR/root/var/lib"
+        chmod 0755 "$CASE_DIR/root" "$CASE_DIR/root/usr" "$CASE_DIR/root/usr/share" \
+            "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc" "$CASE_DIR/root/etc/apt" \
+            "$CASE_DIR/root/etc/apt/sources.list.d" "$CASE_DIR/root/var" "$CASE_DIR/root/var/lib"
+        make_fake_commands "$CASE_DIR/bin"
+    fi
     export PATH="$CASE_DIR/bin:$ORIGINAL_PATH"
     export CLOUDFLARED_TRUST_ANCHOR="$CASE_DIR"
     export CLOUDFLARED_KEYRING="$CASE_DIR/root/usr/share/keyrings/cloudflare-main.gpg"
@@ -688,14 +695,13 @@ uninstall_signal_phase_cases() {
     local signal=$1 phase template="$TEST_DIR/uninstall-signal-template"
     case "$signal" in HUP) expected=129 ;; INT) expected=130 ;; TERM) expected=143 ;; esac
     for phase in before-snapshot-create capture-auto_update_script capture-auto_update_timer capture-legacy_marker lock-acquired before-disable-auto-update after-disable-auto-update before-apt-remove after-apt-remove before-source-remove after-source-remove final-apt-update before-lock-release; do
-        new_case
         if [[ ! -d "$template" ]]; then
+            new_case
             set_old_generation
             configure_repository
-            cp -a "$CASE_DIR" "$template"
+            cp -a "$CASE_DIR" "$template" || fail "copy uninstall signal template"
         else
-            rm -rf "$CASE_DIR"
-            cp -a "$template" "$CASE_DIR"
+            new_case "$template"
         fi
         cp "$CLOUDFLARED_SOURCE_FILE" "$CASE_DIR/expected-source"
         cp "$CLOUDFLARED_REPOSITORY_STATE_DIR/current" "$CASE_DIR/expected-current"
@@ -817,18 +823,12 @@ repository_template="$TEST_DIR/configured-repository-template"
     configure_repository || exit 1
     cp -a "$CASE_DIR" "$repository_template" || exit 1
 )
-restore_configured_repository() {
-    rm -rf "$CASE_DIR" || return 1
-    cp -a "$repository_template" "$CASE_DIR" || return 1
-    init_runtime_config
-}
 
 # Each malformed snapshot runs in a separate process: transaction traps and
 # intentional corrupt fixtures must not leak into subsequent cases.
 for schema_case in version generation duplicate unknown order state mode uid gid digest created payload-name payload-missing payload-extra payload-fifo payload-symlink manifest-fifo ancestor; do
     (
-        new_case
-        restore_configured_repository || fail "schema fixture configure"
+        new_case "$repository_template"
         acquire_repository_lock || fail "schema fixture lock"
         begin_uninstall_transaction || fail "schema fixture capture"
         manifest="$UNINSTALL_SNAPSHOT_DIR/manifest"
@@ -867,10 +867,9 @@ done
 
 for ownership_case in owned foreign inode mode owner gid symlink directory fifo; do
     (
-        new_case
+        new_case "$repository_template"
         uninstall_transaction_hook() { :; }
         trap - EXIT
-        restore_configured_repository || fail "ownership configure"
         acquire_repository_lock || fail "ownership lock"
         begin_uninstall_transaction || fail "ownership capture"
         target="$AUTO_UPDATE_SCRIPT"
@@ -907,10 +906,9 @@ done
 
 for journal_case in generation duplicate state unknown reason; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        restore_configured_repository || fail "journal configure"
         acquire_repository_lock || fail "journal lock"
         begin_uninstall_transaction || fail "journal capture"
         journal="$UNINSTALL_SNAPSHOT_DIR/journal"
@@ -933,10 +931,9 @@ done
 
 for finalization_case in journal archive release restore; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        restore_configured_repository || fail "finalization configure"
         acquire_repository_lock || fail "finalization lock"
         begin_uninstall_transaction || fail "finalization capture"
         snapshot_before="$UNINSTALL_SNAPSHOT_DIR"
@@ -979,9 +976,8 @@ done
 
 for capture_id in auto_update_script auto_update_timer legacy_marker; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "capture configure"
         cp "$SOURCE_FILE" "$CASE_DIR/source-before"
         cp "$KEYRING" "$CASE_DIR/key-before"
         acquire_repository_lock || fail "capture lock"
@@ -1002,10 +998,9 @@ done
 
 for archive_case in intact payload journal; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        restore_configured_repository || fail "archive configure"
         acquire_repository_lock || fail "archive lock"
         begin_uninstall_transaction || fail "archive capture"
         uninstall_transaction_hook() {
@@ -1034,9 +1029,8 @@ done
 
 for interrupted_phase in before-snapshot-create after-snapshot-active after-evidence-rename after-evidence-seal before-pending-clear; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "kill configure"
         cp "$SOURCE_FILE" "$CASE_DIR/source-before"
         (
             trap - EXIT
@@ -1072,9 +1066,8 @@ done
 
 for stage_case in owned foreign; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "stage configure"
         acquire_repository_lock || fail "stage lock"
         begin_uninstall_transaction || fail "stage capture"
         stage=$(mktemp "$CASE_DIR/root/.cloudflared-create.XXXXXX")
@@ -1104,9 +1097,8 @@ done
 for terminal_signal in HUP INT TERM; do
     case "$terminal_signal" in HUP) expected=129 ;; INT) expected=130 ;; TERM) expected=143 ;; esac
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "terminal signal configure"
         rc=0
         (
             trap - EXIT
@@ -1130,9 +1122,8 @@ done
 
 for restore_id in auto_update_script auto_update_service auto_update_timer source current legacy_marker; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "six target configure"
         mkdir -p "$(dirname "$AUTO_UPDATE_SCRIPT")" "$(dirname "$AUTO_UPDATE_SERVICE")"
         write_auto_update_files || fail "six target auto update"
         printf managed > "$STATE_DIR/repository-managed"
@@ -1165,9 +1156,8 @@ done
 for target_id in auto_update_script auto_update_service auto_update_timer source current legacy_marker; do
     for bad_metadata in mode owner gid symlink directory fifo; do
         (
-            new_case
+            new_case "$repository_template"
             trap - EXIT
-            restore_configured_repository || fail "metadata configure"
             mkdir -p "$(dirname "$AUTO_UPDATE_SCRIPT")" "$(dirname "$AUTO_UPDATE_SERVICE")"
             write_auto_update_files || fail "metadata auto update"
             printf managed > "$STATE_DIR/repository-managed"
@@ -1213,9 +1203,8 @@ pass "pure paths validate default root anchor and normalized non-root boundaries
 for creation_phase in before-create-marker before-create-manifest-stage before-create-manifest-rename before-create-publish after-create-publish; do
     for creation_fault in failure HUP INT TERM; do
         (
-            new_case
+            new_case "$repository_template"
             trap - EXIT
-            restore_configured_repository || fail "creation configure"
             printf payload > "$CASE_DIR/payload"
             chmod 0600 "$CASE_DIR/payload"
             rc=0
@@ -1246,9 +1235,8 @@ done
 
 for bookkeeping_fault in marker stage rename; do
     (
-        new_case
+        new_case "$repository_template"
         trap - EXIT
-        restore_configured_repository || fail "bookkeeping configure"
         printf payload > "$CASE_DIR/payload"; chmod 0600 "$CASE_DIR/payload"
         acquire_repository_lock || fail "bookkeeping lock"
         begin_uninstall_transaction || fail "bookkeeping capture"
@@ -1298,9 +1286,8 @@ pass "gpg repository URL rejected without overwrite or download"
 for capture_file in old-key old-source old-current; do
     for capture_fault in copy partial chmod HUP INT TERM exit0; do
         (
-            new_case
+            new_case "$repository_template"
             trap - EXIT
-            restore_configured_repository || fail "capture fixture"
             for object in "$KEYRING" "$SOURCE_FILE" "$REPOSITORY_STATE_DIR/current"; do
                 cp -p "$object" "$CASE_DIR/$(basename "$object").before"
             done
@@ -1402,9 +1389,8 @@ done
 for restore_object in key source current; do
     for restore_fault in partial wrong-content wrong-mode rename post-content post-mode; do
         (
-            new_case
+            new_case "$repository_template"
             trap - EXIT
-            restore_configured_repository || fail "restore fixture"
             begin_repository_transaction || fail "restore transaction"
             snapshot=$REPOSITORY_TRANSACTION_DIR
             printf historical > "$REPOSITORY_STATE_DIR/current.rollback"
@@ -1585,9 +1571,8 @@ done
 for phase in disable-systemctl disable-backup disable-delete; do
     for fault in HUP INT TERM zero failure; do
         (
-            new_case
+            new_case "$repository_template"
             trap - EXIT
-            restore_configured_repository || fail "disable fixture"
             write_auto_update_files || fail "disable files"
             rc=0
             (
