@@ -113,14 +113,14 @@ FAKE
 new_case() {
     local template="${1:-}"
     CASE_DIR="$TEST_DIR/case"
-    rm -rf "$CASE_DIR"
+    rm -rf "$CASE_DIR" || fail "remove stale fixture case dir $CASE_DIR"
     if [[ -n "$template" ]]; then
         cp -a "$template" "$CASE_DIR" || fail "copy fixture template $template"
     else
         mkdir -p "$CASE_DIR"
     fi
     export CASE_DIR FAKE_LOG="$CASE_DIR/fake.log"
-    : > "$FAKE_LOG"
+    : > "$FAKE_LOG" || fail "reset fake command log $FAKE_LOG"
     if [[ -z "$template" ]]; then
         mkdir -p "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc/apt/sources.list.d" \
             "$CASE_DIR/root/var/lib"
@@ -155,7 +155,7 @@ new_case() {
         source "$ROOT_DIR/tools/cloudflare_tunnel.sh"
         SCRIPT_SOURCED=1
     fi
-    init_runtime_config
+    init_runtime_config || fail "initialize Cloudflare runtime config"
 }
 
 set_old_generation() {
