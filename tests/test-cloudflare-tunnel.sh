@@ -810,12 +810,25 @@ pass "legacy binary and service migration behavior remains"
 
 
 
+repository_template="$TEST_DIR/configured-repository-template"
+(
+    new_case
+    trap - EXIT
+    configure_repository || exit 1
+    cp -a "$CASE_DIR" "$repository_template" || exit 1
+)
+restore_configured_repository() {
+    rm -rf "$CASE_DIR" || return 1
+    cp -a "$repository_template" "$CASE_DIR" || return 1
+    init_runtime_config
+}
+
 # Each malformed snapshot runs in a separate process: transaction traps and
 # intentional corrupt fixtures must not leak into subsequent cases.
 for schema_case in version generation duplicate unknown order state mode uid gid digest created payload-name payload-missing payload-extra payload-fifo payload-symlink manifest-fifo ancestor; do
     (
         new_case
-        configure_repository || fail "schema fixture configure"
+        restore_configured_repository || fail "schema fixture configure"
         acquire_repository_lock || fail "schema fixture lock"
         begin_uninstall_transaction || fail "schema fixture capture"
         manifest="$UNINSTALL_SNAPSHOT_DIR/manifest"
@@ -857,7 +870,7 @@ for ownership_case in owned foreign inode mode owner gid symlink directory fifo;
         new_case
         uninstall_transaction_hook() { :; }
         trap - EXIT
-        configure_repository || fail "ownership configure"
+        restore_configured_repository || fail "ownership configure"
         acquire_repository_lock || fail "ownership lock"
         begin_uninstall_transaction || fail "ownership capture"
         target="$AUTO_UPDATE_SCRIPT"
@@ -897,7 +910,7 @@ for journal_case in generation duplicate state unknown reason; do
         new_case
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        configure_repository || fail "journal configure"
+        restore_configured_repository || fail "journal configure"
         acquire_repository_lock || fail "journal lock"
         begin_uninstall_transaction || fail "journal capture"
         journal="$UNINSTALL_SNAPSHOT_DIR/journal"
@@ -923,7 +936,7 @@ for finalization_case in journal archive release restore; do
         new_case
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        configure_repository || fail "finalization configure"
+        restore_configured_repository || fail "finalization configure"
         acquire_repository_lock || fail "finalization lock"
         begin_uninstall_transaction || fail "finalization capture"
         snapshot_before="$UNINSTALL_SNAPSHOT_DIR"
@@ -968,7 +981,7 @@ for capture_id in auto_update_script auto_update_timer legacy_marker; do
     (
         new_case
         trap - EXIT
-        configure_repository || fail "capture configure"
+        restore_configured_repository || fail "capture configure"
         cp "$SOURCE_FILE" "$CASE_DIR/source-before"
         cp "$KEYRING" "$CASE_DIR/key-before"
         acquire_repository_lock || fail "capture lock"
@@ -992,7 +1005,7 @@ for archive_case in intact payload journal; do
         new_case
         trap - EXIT
         uninstall_transaction_hook() { :; }
-        configure_repository || fail "archive configure"
+        restore_configured_repository || fail "archive configure"
         acquire_repository_lock || fail "archive lock"
         begin_uninstall_transaction || fail "archive capture"
         uninstall_transaction_hook() {
@@ -1023,7 +1036,7 @@ for interrupted_phase in before-snapshot-create after-snapshot-active after-evid
     (
         new_case
         trap - EXIT
-        configure_repository || fail "kill configure"
+        restore_configured_repository || fail "kill configure"
         cp "$SOURCE_FILE" "$CASE_DIR/source-before"
         (
             trap - EXIT
@@ -1061,7 +1074,7 @@ for stage_case in owned foreign; do
     (
         new_case
         trap - EXIT
-        configure_repository || fail "stage configure"
+        restore_configured_repository || fail "stage configure"
         acquire_repository_lock || fail "stage lock"
         begin_uninstall_transaction || fail "stage capture"
         stage=$(mktemp "$CASE_DIR/root/.cloudflared-create.XXXXXX")
@@ -1093,7 +1106,7 @@ for terminal_signal in HUP INT TERM; do
     (
         new_case
         trap - EXIT
-        configure_repository || fail "terminal signal configure"
+        restore_configured_repository || fail "terminal signal configure"
         rc=0
         (
             trap - EXIT
@@ -1119,7 +1132,7 @@ for restore_id in auto_update_script auto_update_service auto_update_timer sourc
     (
         new_case
         trap - EXIT
-        configure_repository || fail "six target configure"
+        restore_configured_repository || fail "six target configure"
         mkdir -p "$(dirname "$AUTO_UPDATE_SCRIPT")" "$(dirname "$AUTO_UPDATE_SERVICE")"
         write_auto_update_files || fail "six target auto update"
         printf managed > "$STATE_DIR/repository-managed"
@@ -1148,19 +1161,6 @@ for restore_id in auto_update_script auto_update_service auto_update_timer sourc
     }
     pass "restore failure $restore_id continues remaining five targets and preserves original evidence"
 done
-
-repository_template="$TEST_DIR/configured-repository-template"
-(
-    new_case
-    trap - EXIT
-    configure_repository || exit 1
-    cp -a "$CASE_DIR" "$repository_template" || exit 1
-)
-restore_configured_repository() {
-    rm -rf "$CASE_DIR" || return 1
-    cp -a "$repository_template" "$CASE_DIR" || return 1
-    init_runtime_config
-}
 
 for target_id in auto_update_script auto_update_service auto_update_timer source current legacy_marker; do
     for bad_metadata in mode owner gid symlink directory fifo; do
@@ -1248,7 +1248,7 @@ for bookkeeping_fault in marker stage rename; do
     (
         new_case
         trap - EXIT
-        configure_repository || fail "bookkeeping configure"
+        restore_configured_repository || fail "bookkeeping configure"
         printf payload > "$CASE_DIR/payload"; chmod 0600 "$CASE_DIR/payload"
         acquire_repository_lock || fail "bookkeeping lock"
         begin_uninstall_transaction || fail "bookkeeping capture"
@@ -1587,7 +1587,7 @@ for phase in disable-systemctl disable-backup disable-delete; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "disable fixture"
+            restore_configured_repository || fail "disable fixture"
             write_auto_update_files || fail "disable files"
             rc=0
             (

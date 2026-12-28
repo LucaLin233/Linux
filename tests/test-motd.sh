@@ -1130,11 +1130,20 @@ for native_id in uname motd_news; do
 )
 done
 
+sigkill_template="$TEST_DIR/sigkill-template"
+(
+    set -euo pipefail
+    create_fixture "$sigkill_template"
+    export_paths "$sigkill_template"
+    printf news > "$MOTD_ETC_ROOT/update-motd.d/50-motd-news"
+    chmod 0755 "$MOTD_ETC_ROOT/update-motd.d/50-motd-news"
+    bash -c '. "$1"; motd_run_locked_operation install' _ "$ROOT_DIR/tools/setup-motd.sh"
+)
 for kill_phase in transaction-snapshot-building transaction-final-moved target-committed-motd target-committed-issue_net target-committed-motd_news committed-cleanup committed-old-generation-cleaned committed-pending-removed; do
 (
-    root="$TEST_DIR/sigkill-$kill_phase"; create_fixture "$root"; export_paths "$root"
-    printf news > "$MOTD_ETC_ROOT/update-motd.d/50-motd-news"; chmod 0755 "$MOTD_ETC_ROOT/update-motd.d/50-motd-news"
-    bash -c '. "$1"; motd_run_locked_operation install' _ "$ROOT_DIR/tools/setup-motd.sh"
+    root="$TEST_DIR/sigkill-$kill_phase"
+    cp -a "$sigkill_template" "$root" || exit 1
+    export_paths "$root"
     before=$(target_hash "$root")
     rc=0
     KILL_PHASE="$kill_phase" bash "$TEST_DIR/sigkill-child.sh" "$ROOT_DIR/tools/setup-motd.sh" >/dev/null 2>&1 || rc=$?
