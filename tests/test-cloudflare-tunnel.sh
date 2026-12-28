@@ -121,6 +121,8 @@ new_case() {
     chmod 0755 "$CASE_DIR/root" "$CASE_DIR/root/usr" "$CASE_DIR/root/usr/share" \
         "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc" "$CASE_DIR/root/etc/apt" \
         "$CASE_DIR/root/etc/apt/sources.list.d" "$CASE_DIR/root/var" "$CASE_DIR/root/var/lib"
+    make_fake_commands "$CASE_DIR/bin"
+    export PATH="$CASE_DIR/bin:$ORIGINAL_PATH"
     export CLOUDFLARED_TRUST_ANCHOR="$CASE_DIR"
     export CLOUDFLARED_KEYRING="$CASE_DIR/root/usr/share/keyrings/cloudflare-main.gpg"
     export CLOUDFLARED_SOURCE_FILE="$CASE_DIR/root/etc/apt/sources.list.d/cloudflared.list"
@@ -182,9 +184,6 @@ run_failure_case() {
 }
 
 ORIGINAL_PATH=$PATH
-FAKE_BIN="$TEST_DIR/fake-bin"
-make_fake_commands "$FAKE_BIN"
-export PATH="$FAKE_BIN:$ORIGINAL_PATH"
 
 
 new_case
@@ -1445,7 +1444,7 @@ for operation in install_cloudflared upgrade_cloudflared; do
     (
         new_case
         trap - EXIT
-        cp "$FAKE_BIN/cloudflared" "$APT_BIN"
+        cp "$CASE_DIR/bin/cloudflared" "$APT_BIN"
         dpkg-query() { [[ "$*" == *'db:Status-Status'* ]] && { printf installed; return 0; }; return 1; }
         timer_enabled=true
         systemctl() {
