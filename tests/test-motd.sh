@@ -1957,6 +1957,71 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     pass "legacy snapshot without hook state restores cleanly"
 )
 
+for motd_validation_impl in tool module; do
+for motd_validation_case in permission partial order empty tamper; do
+(
+    root="$TEST_DIR/validation-$motd_validation_impl-$motd_validation_case"
+    create_fixture "$root"
+    export_paths "$root"
+    if [[ "$motd_validation_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
+    snapshot="$root/snapshot"
+    generation=0123456789abcdef0123456789abcdef
+    scope=previous
+    if [[ "$motd_validation_case" == empty ]]; then
+        rm -f "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome" "$MOTD_ETC_ROOT/update-motd.d/10-uname"
+        scope=initial
+    fi
+    motd_capture_snapshot_to_dir "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl $motd_validation_case capture"
+    case "$motd_validation_case" in
+        permission)
+            chmod 0644 "$snapshot/objects/uname"
+            sha_calls=0
+            sha256sum() { sha_calls=$((sha_calls + 1)); command sha256sum "$@"; }
+            assert_fail "$motd_validation_impl rejects wrong last object mode" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            assert_eq 0 "$sha_calls" "$motd_validation_impl hashes nothing when last object mode is wrong"
+            ;;
+        partial)
+            sha256sum() { command sha256sum "${@: -1}"; return 1; }
+            assert_fail "$motd_validation_impl rejects partial sha output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            unset -f sha256sum
+            stat() {
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then command stat "$@" | sed -n 1p; return 1; fi
+                command stat "$@"
+            }
+            assert_fail "$motd_validation_impl rejects partial stat output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            unset -f stat
+            ;;
+        order)
+            sha256sum() {
+                local output
+                local -a lines=()
+                output=$(command sha256sum "$@") || return 1
+                mapfile -t lines <<< "$output"
+                printf '%s\n' "${lines[1]}" "${lines[0]}" "${lines[@]:2}"
+            }
+            assert_fail "$motd_validation_impl rejects out-of-order sha output" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            ;;
+        empty)
+            sha_calls=0; batch_stat_calls=0
+            sha256sum() { sha_calls=$((sha_calls + 1)); return 1; }
+            stat() {
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then batch_stat_calls=$((batch_stat_calls + 1)); return 1; fi
+                command stat "$@"
+            }
+            motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl accepts empty regular set"
+            assert_eq 0 "$sha_calls" "$motd_validation_impl skips hash for empty regular set"
+            assert_eq 0 "$batch_stat_calls" "$motd_validation_impl skips batch stat for empty regular set"
+            ;;
+        tamper)
+            motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl validates initial snapshot"
+            printf tampered > "$snapshot/objects/issue"
+            assert_fail "$motd_validation_impl detects tamper between consecutive validations" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            ;;
+    esac
+)
+done
+done
+
 motd_profile_now_us() { REPLY=$((10#${EPOCHREALTIME/./})); }
 
 motd_profile_timed() {
