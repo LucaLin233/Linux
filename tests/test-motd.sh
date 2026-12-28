@@ -1966,6 +1966,7 @@ motd_profile_timed() {
     "$@" || status=$?
     motd_profile_now_us; finished=$REPLY
     printf 'PROFILE wrapped label=%s elapsed_us=%s status=%s\n' "$label" "$((finished - started))" "$status"
+    return "$status"
 }
 
 motd_profile_unwrapped() {
@@ -1989,7 +1990,7 @@ motd_profile_unwrapped() {
 
 motd_profile_wrapped() {
     local root="$1" records="$2" depth=0 fn cmd
-    local -a starts=() children=()
+    local -a starts=()
     create_fixture "$root"
     export_paths "$root"
     load_motd
@@ -1997,17 +1998,13 @@ motd_profile_wrapped() {
         local t=${EPOCHREALTIME/./}
         depth=$((depth + 1))
         starts[$depth]=$((10#$t))
-        children[$depth]=0
     }
     prof_leave() {
-        local name="$1" rc="$2" end elapsed child excl
+        local name="$1" rc="$2" end elapsed
         end=$((10#${EPOCHREALTIME/./}))
         elapsed=$((end - starts[$depth]))
-        child=${children[$depth]}
-        excl=$((elapsed - child))
-        printf '%s\t%s\t%s\n' "$name" "$elapsed" "$excl" >> "$records"
+        printf '%s\t%s\n' "$name" "$elapsed" >> "$records"
         depth=$((depth - 1))
-        if (( depth > 0 )); then children[$depth]=$((children[$depth] + elapsed)); fi
         return "$rc"
     }
     prof_wrap_fn() {
@@ -2046,12 +2043,13 @@ if [[ -n "${CI:-}" ]]; then
         profile_records="$TEST_DIR/profile.records"
         trap 'command rm -rf "$profile_base_root" "$profile_wrap_root" "$profile_records"' EXIT
         : > "$profile_records"
-        ( motd_profile_unwrapped "$profile_base_root" )
-        ( motd_profile_wrapped "$profile_wrap_root" "$profile_records" )
+        ( trap - EXIT; motd_profile_unwrapped "$profile_base_root" )
+        ( trap - EXIT; motd_profile_wrapped "$profile_wrap_root" "$profile_records" )
+        [[ -s "$profile_records" ]] || { printf 'PROFILE error=empty-records\n' >&2; exit 1; }
         LC_ALL=C awk -F '\t' '
-            { count[$1]++; incl[$1] += $2; excl[$1] += $3 }
-            END { for (name in count) printf "PROFILE callee=%s count=%d inclusive_us=%d exclusive_us=%d\n", name, count[name], incl[name], excl[name] }
+            { count[$1]++; incl[$1] += $2 }
+            END { for (name in count) printf "PROFILE callee=%s count=%d inclusive_us=%d\n", name, count[name], incl[name] }
         ' "$profile_records" | LC_ALL=C sort -t ' ' -k2,2
-    ) || true
+    )
 fi
 printf 'All MOTD rollback final validation tests passed.\n'
