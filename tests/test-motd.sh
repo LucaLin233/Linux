@@ -1956,4 +1956,77 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     assert_eq original "$(cat "$MOTD_ETC_ROOT/motd")" "legacy snapshot restore keeps working"
     pass "legacy snapshot without hook state restores cleanly"
 )
+
+for motd_validation_impl in tool module; do
+for motd_validation_case in permission partial order empty tamper; do
+(
+    root="$TEST_DIR/validation-$motd_validation_impl-$motd_validation_case"
+    create_fixture "$root"
+    export_paths "$root"
+    if [[ "$motd_validation_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
+    snapshot="$root/snapshot"
+    generation=0123456789abcdef0123456789abcdef
+    scope=previous
+    if [[ "$motd_validation_case" == empty ]]; then
+        rm -f "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome" "$MOTD_ETC_ROOT/update-motd.d/10-uname"
+        scope=initial
+    fi
+    if [[ "$motd_validation_case" == order ]]; then
+        # 首两对象内容相同，使摘要列相同；交换输出仅交换路径也必须被拒绝。
+        printf same > "$MOTD_ETC_ROOT/motd"
+        printf same > "$MOTD_ETC_ROOT/issue"
+    fi
+    motd_capture_snapshot_to_dir "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl $motd_validation_case capture"
+    case "$motd_validation_case" in
+        permission)
+            chmod 0644 "$snapshot/objects/uname"
+            sha256sum() { : > "$root/sha-called"; command sha256sum "$@"; }
+            assert_fail "$motd_validation_impl rejects wrong last object mode" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ ! -e "$root/sha-called" ]] || fail "$motd_validation_impl hashes despite wrong last object mode"
+            ;;
+        partial)
+            sha256sum() { : > "$root/sha-called"; command sha256sum "${@: -1}"; return 1; }
+            assert_fail "$motd_validation_impl rejects partial sha output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/sha-called" ]] || fail "$motd_validation_impl partial sha case never called sha256sum"
+            unset -f sha256sum
+            stat() {
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then : > "$root/stat-called"; command stat "$@" | sed -n 1p; return 1; fi
+                command stat "$@"
+            }
+            assert_fail "$motd_validation_impl rejects partial stat output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/stat-called" ]] || fail "$motd_validation_impl partial stat case never called batch stat"
+            unset -f stat
+            ;;
+        order)
+            sha256sum() {
+                : > "$root/sha-called"
+                local output
+                local -a lines=()
+                output=$(command sha256sum "$@") || return 1
+                mapfile -t lines <<< "$output"
+                printf '%s\n' "${lines[1]}" "${lines[0]}" "${lines[@]:2}"
+            }
+            assert_fail "$motd_validation_impl rejects out-of-order sha output" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/sha-called" ]] || fail "$motd_validation_impl order case never called sha256sum"
+            ;;
+        empty)
+            sha256sum() { : > "$root/sha-called"; return 1; }
+            stat() {
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then : > "$root/stat-called"; return 1; fi
+                command stat "$@"
+            }
+            motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl accepts empty regular set"
+            [[ ! -e "$root/sha-called" ]] || fail "$motd_validation_impl hashes empty regular set"
+            [[ ! -e "$root/stat-called" ]] || fail "$motd_validation_impl batch stats empty regular set"
+            ;;
+        tamper)
+            motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl validates initial snapshot"
+            printf tampered > "$snapshot/objects/issue"
+            assert_fail "$motd_validation_impl detects tamper between consecutive validations" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            ;;
+    esac
+)
+done
+done
+
 printf 'All MOTD rollback final validation tests passed.\n'

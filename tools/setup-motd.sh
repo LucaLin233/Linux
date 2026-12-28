@@ -256,8 +256,10 @@ motd_reset_snapshot_metadata() {
 
 motd_validate_snapshot() {
     local directory="$1" expected_scope="$2" expected_generation="${3:-}"
-    local manifest line key scope="" generation="" id state uid gid mode atime mtime digest extra object actual metadata
-    local line_number=0 target_index=0
+    local manifest line key scope="" generation="" id state uid gid mode atime mtime digest extra object metadata
+    local line_number=0 target_index=0 stat_output sha_output
+    local -a regular_objects=()
+    local regular_stat_expected="" regular_sha_expected=""
     motd_validate_secure_directory "$directory" || return 1
     motd_validate_secure_directory "$directory/objects" || return 1
     manifest="$directory/manifest"
@@ -276,9 +278,11 @@ motd_validate_snapshot() {
                 case "$state" in
                     regular)
                         [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ && "$atime" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
-                        motd_validate_secure_file "$object" || return 1
-                        actual=$(sha256sum "$object") || return 1
-                        [[ "${actual%% *}" == "$digest" ]] || return 1
+                        [[ -f "$object" && ! -L "$object" ]] || return 1
+                        regular_objects+=("$object")
+                        # %f 8180 表示普通文件 0600。
+                        regular_stat_expected+="8180:${MOTD_TRUSTED_UID}:${MOTD_TRUSTED_GID}:${object}"$'\n'
+                        regular_sha_expected+="${digest}  ${object}"$'\n'
                         ;;
                     symlink)
                         [[ "$uid$gid$mode$atime$mtime$digest" == ------ && -L "$object" ]] || return 1
@@ -301,7 +305,15 @@ motd_validate_snapshot() {
                 ;;
         esac
     done < "$manifest"
-    [[ "$line_number" == 9 && "$target_index" == 6 ]]
+    [[ "$line_number" == 9 && "$target_index" == 6 ]] || return 1
+    if (( ${#regular_objects[@]} > 0 )); then
+        stat_output=$(stat -c '%f:%u:%g:%n' -- "${regular_objects[@]}" && printf '\n\001') || return 1
+        stat_output=${stat_output%$'\n\001'}
+        [[ "$stat_output" == "$regular_stat_expected" ]] || return 1
+        sha_output=$(sha256sum -- "${regular_objects[@]}" && printf '\n\001') || return 1
+        sha_output=${sha_output%$'\n\001'}
+        [[ "$sha_output" == "$regular_sha_expected" ]] || return 1
+    fi
 }
 
 motd_target_configuration_is_managed() {
