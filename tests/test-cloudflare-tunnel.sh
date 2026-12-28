@@ -685,12 +685,18 @@ pass "configure then real repository uninstall removes source and preserves keyr
 # The uninstall signal matrix is 39 independent cases (3 signals x 13 phases),
 # each building its own fixture, run in HUP, INT, TERM order.
 uninstall_signal_phase_cases() {
-    local signal=$1 phase
+    local signal=$1 phase template="$TEST_DIR/uninstall-signal-template"
     case "$signal" in HUP) expected=129 ;; INT) expected=130 ;; TERM) expected=143 ;; esac
     for phase in before-snapshot-create capture-auto_update_script capture-auto_update_timer capture-legacy_marker lock-acquired before-disable-auto-update after-disable-auto-update before-apt-remove after-apt-remove before-source-remove after-source-remove final-apt-update before-lock-release; do
         new_case
-        set_old_generation
-        configure_repository
+        if [[ ! -d "$template" ]]; then
+            set_old_generation
+            configure_repository
+            cp -a "$CASE_DIR" "$template"
+        else
+            rm -rf "$CASE_DIR"
+            cp -a "$template" "$CASE_DIR"
+        fi
         cp "$CLOUDFLARED_SOURCE_FILE" "$CASE_DIR/expected-source"
         cp "$CLOUDFLARED_REPOSITORY_STATE_DIR/current" "$CASE_DIR/expected-current"
         set +e
@@ -1143,12 +1149,25 @@ for restore_id in auto_update_script auto_update_service auto_update_timer sourc
     pass "restore failure $restore_id continues remaining five targets and preserves original evidence"
 done
 
+repository_template="$TEST_DIR/configured-repository-template"
+(
+    new_case
+    trap - EXIT
+    configure_repository || exit 1
+    cp -a "$CASE_DIR" "$repository_template" || exit 1
+)
+restore_configured_repository() {
+    rm -rf "$CASE_DIR" || return 1
+    cp -a "$repository_template" "$CASE_DIR" || return 1
+    init_runtime_config
+}
+
 for target_id in auto_update_script auto_update_service auto_update_timer source current legacy_marker; do
     for bad_metadata in mode owner gid symlink directory fifo; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "metadata configure"
+            restore_configured_repository || fail "metadata configure"
             mkdir -p "$(dirname "$AUTO_UPDATE_SCRIPT")" "$(dirname "$AUTO_UPDATE_SERVICE")"
             write_auto_update_files || fail "metadata auto update"
             printf managed > "$STATE_DIR/repository-managed"
@@ -1196,7 +1215,7 @@ for creation_phase in before-create-marker before-create-manifest-stage before-c
         (
             new_case
             trap - EXIT
-            configure_repository || fail "creation configure"
+            restore_configured_repository || fail "creation configure"
             printf payload > "$CASE_DIR/payload"
             chmod 0600 "$CASE_DIR/payload"
             rc=0
@@ -1281,7 +1300,7 @@ for capture_file in old-key old-source old-current; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "capture fixture"
+            restore_configured_repository || fail "capture fixture"
             for object in "$KEYRING" "$SOURCE_FILE" "$REPOSITORY_STATE_DIR/current"; do
                 cp -p "$object" "$CASE_DIR/$(basename "$object").before"
             done
@@ -1385,7 +1404,7 @@ for restore_object in key source current; do
         (
             new_case
             trap - EXIT
-            configure_repository || fail "restore fixture"
+            restore_configured_repository || fail "restore fixture"
             begin_repository_transaction || fail "restore transaction"
             snapshot=$REPOSITORY_TRANSACTION_DIR
             printf historical > "$REPOSITORY_STATE_DIR/current.rollback"

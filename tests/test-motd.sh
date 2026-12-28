@@ -186,12 +186,19 @@ motd_run_locked_operation install
 CHILD
 chmod 0700 "$TEST_DIR/building-signal-child.sh"
 run_rollback_damage_cases() {
-    local rollback_impl=$1 rollback_damage root
-    for rollback_damage in motd-content issue-mode custom-inode absent-regular absent-symlink absent-fifo symlink-target; do
+    local rollback_impl=$1 rollback_damage root template
+    template="$TEST_DIR/rollback-damage-template-$rollback_impl"
     (
-        root="$TEST_DIR/rollback-final-$rollback_impl-$rollback_damage"; create_fixture "$root"; export_paths "$root"
+        create_fixture "$template"; export_paths "$template"
         if [[ "$rollback_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
+    )
+    for rollback_damage in motd-content issue-mode custom-inode absent-regular absent-symlink absent-fifo symlink-target; do
+    (
+        root="$TEST_DIR/rollback-final-$rollback_impl-$rollback_damage"
+        cp -a "$template" "$root" || fail "rollback damage $rollback_impl $rollback_damage template restore"
+        export_paths "$root"
+        if [[ "$rollback_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         case "$rollback_damage" in
             motd-content) printf 'pre-run-motd\n' > "$MOTD_ETC_ROOT/motd" ;;
             issue-mode) chmod 0600 "$MOTD_ETC_ROOT/issue" ;;
@@ -978,11 +985,24 @@ for signal_name in HUP INT TERM; do
 )
 done
 
-for pending_phase in pending-create pending-write pending-chown pending-chmod pending-publish; do
+installed_root="$TEST_DIR/installed-template"
 (
-    root="$TEST_DIR/pending-failure-$pending_phase"; create_fixture "$root"; export_paths "$root"
+    create_fixture "$installed_root"
+    export_paths "$installed_root"
     load_motd
     motd_run_locked_operation install
+)
+prepare_installed_root() {
+    local root="$1"
+    cp -a "$installed_root" "$root" || return 1
+    export_paths "$root" || return 1
+    load_motd
+}
+
+for pending_phase in pending-create pending-write pending-chown pending-chmod pending-publish; do
+(
+    root="$TEST_DIR/pending-failure-$pending_phase"
+    prepare_installed_root "$root"
     before=$(target_hash "$root"); before_generations=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_transaction_phase_hook() { [[ "$1" != "$pending_phase" ]]; }
     assert_fail "pending $pending_phase failure returns nonzero" motd_run_locked_operation install
@@ -997,8 +1017,8 @@ done
 
 for pending_kind in broken-symlink symlink directory fifo mode owner gid; do
 (
-    root="$TEST_DIR/pending-kind-$pending_kind"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/pending-kind-$pending_kind"
+    prepare_installed_root "$root"
     pending="$MOTD_STATE_DIR/pending"
     case "$pending_kind" in
         broken-symlink) ln -s "$root/missing" "$pending" ;;
@@ -1300,8 +1320,8 @@ done
 
 for building_phase in transaction-snapshot-building capture-motd capture-issue_net capture-motd_news snapshot-commit transaction-final-move; do
 (
-    root="$TEST_DIR/building-fail-$building_phase"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/building-fail-$building_phase"
+    prepare_installed_root "$root"
     before=$(target_hash "$root"); before_pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"; before_count=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_transaction_phase_hook() { case "$building_phase:$1" in transaction-snapshot-building:transaction-snapshot-building|snapshot-commit:snapshot-commit|transaction-final-move:transaction-final-move) return 1 ;; esac; return 0; }
     motd_snapshot_capture_hook() { [[ "$MOTD_TRANSACTION_LIFECYCLE" == building ]] || return 0; case "$building_phase:$1" in capture-motd:motd|capture-issue_net:issue_net|capture-motd_news:motd_news) return 1 ;; esac; return 0; }
@@ -1376,8 +1396,8 @@ done
 for hidden_location in transactions generations root; do
     for hidden_kind in file symlink fifo dir; do
     (
-        root="$TEST_DIR/hidden-$hidden_location-$hidden_kind"; create_fixture "$root"; export_paths "$root"
-        load_motd; motd_run_locked_operation install
+        root="$TEST_DIR/hidden-$hidden_location-$hidden_kind"
+        prepare_installed_root "$root"
         case "$hidden_location" in transactions) parent="$MOTD_TRANSACTION_PARENT" ;; generations) parent="$MOTD_STATE_DIR/generations" ;; root) parent="$MOTD_STATE_DIR" ;; esac
         object="$parent/.evil-$hidden_kind"
         case "$hidden_kind" in file) printf evil > "$object" ;; symlink) ln -s "$root/missing" "$object" ;; fifo) mkfifo "$object" ;; dir) mkdir "$object" ;; esac
@@ -1467,12 +1487,19 @@ for noop_impl in tool module; do
 done
 
 for noop_impl in tool module; do
-    for noop_change in regular-content regular-mode regular-inode regular-symlink symlink-target absent-regular; do
+    template="$TEST_DIR/noop-unknown-template-$noop_impl"
     (
-        root="$TEST_DIR/noop-unknown-$noop_impl-$noop_change"; create_fixture "$root"; export_paths "$root"
+        create_fixture "$template"; export_paths "$template"
         printf '# linux-setup:managed-motd\n' > "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"; chmod 0755 "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
         if [[ "$noop_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
+    )
+    for noop_change in regular-content regular-mode regular-inode regular-symlink symlink-target absent-regular; do
+    (
+        root="$TEST_DIR/noop-unknown-$noop_impl-$noop_change"
+        cp -a "$template" "$root" || fail "noop unknown $noop_impl $noop_change template restore"
+        export_paths "$root"
+        if [[ "$noop_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         case "$noop_change" in regular-content|regular-symlink) target_id=motd ;; regular-mode) target_id=issue ;; regular-inode) target_id=custom_welcome ;; symlink-target) target_id="uname"; rm -f "${MOTD_PATH_BY_ID[$target_id]}"; ln -s "$root/link-one" "${MOTD_PATH_BY_ID[$target_id]}" ;; absent-regular) target_id=motd_news ;; esac
         before=$(target_hash "$root")
         motd_target_commit_hook() { local id="$2" path="$3" replacement; [[ "$id" == "$target_id" ]] || return 0; case "$noop_change" in regular-content) printf changed > "$path" ;; regular-mode) chmod 0600 "$path" ;; regular-inode) replacement="${path}.replacement"; cp "$path" "$replacement"; chmod 0755 "$replacement"; mv -Tf "$replacement" "$path" ;; regular-symlink) rm -f "$path"; ln -s "$root/other" "$path" ;; symlink-target) rm -f "$path"; ln -s "$root/link-two" "$path" ;; absent-regular) printf created > "$path"; chmod 0755 "$path" ;; esac; return 0; }
@@ -1499,7 +1526,8 @@ done
 
 for illegal_legacy_name in motd.previous-unknown issue.previous-unknown motd.invalid-backup evil.initial-backup; do
 (
-    root="$TEST_DIR/legacy-name-${illegal_legacy_name//[^a-zA-Z0-9]/-}"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/legacy-name-${illegal_legacy_name//[^a-zA-Z0-9]/-}"
+    prepare_installed_root "$root"
     object="$MOTD_STATE_DIR/$illegal_legacy_name"; printf invalid > "$object"; chmod 0600 "$object"; before=$(target_hash "$root"); pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"
     assert_fail "illegal legacy name $illegal_legacy_name rejected" motd_run_locked_operation install
     assert_eq "$before" "$(target_hash "$root")" "illegal legacy name $illegal_legacy_name preserves targets"
@@ -1510,7 +1538,9 @@ done
 
 for legacy_backup_kind in directory fifo socket writable wrong-owner wrong-gid device; do
 (
-    root="$TEST_DIR/legacy-backup-$legacy_backup_kind"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install; object="$MOTD_STATE_DIR/motd.initial-backup"
+    root="$TEST_DIR/legacy-backup-$legacy_backup_kind"
+    prepare_installed_root "$root"
+    object="$MOTD_STATE_DIR/motd.initial-backup"
     case "$legacy_backup_kind" in
         directory) mkdir "$object" ;; fifo) mkfifo "$object" ;;
         socket) if command -v python3 >/dev/null 2>&1; then python3 - "$object" <<'PY'
@@ -1534,7 +1564,9 @@ done
 for legacy_marker_name in motd.initial-absent issue.initial-unknown motd.previous-absent; do
     for legacy_marker_kind in symlink directory fifo writable; do
     (
-        root="$TEST_DIR/legacy-marker-${legacy_marker_name//[^a-zA-Z0-9]/-}-$legacy_marker_kind"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install; object="$MOTD_STATE_DIR/$legacy_marker_name"
+        root="$TEST_DIR/legacy-marker-${legacy_marker_name//[^a-zA-Z0-9]/-}-$legacy_marker_kind"
+        prepare_installed_root "$root"
+        object="$MOTD_STATE_DIR/$legacy_marker_name"
         case "$legacy_marker_kind" in symlink) ln -s "$root/missing" "$object" ;; directory) mkdir "$object" ;; fifo) mkfifo "$object" ;; writable) printf bad > "$object"; chmod 0666 "$object" ;; esac
         before=$(target_hash "$root"); pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"
         assert_fail "legacy marker $legacy_marker_name $legacy_marker_kind rejected" motd_run_locked_operation install
