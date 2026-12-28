@@ -273,6 +273,12 @@ printf '%s\n' 'Model name:  AMD EPYC-Milan' 'CPU(s):  16' 'Thread(s) per core:  
 LSCPU
 cat >"$TEST_DIR/bin-stable/motd-fixture"<<'FIXTURE'
 #!/usr/bin/env bash
+sleep() {
+    if [[ "$#" -eq 1 && "$1" == "0.2" ]]; then
+        return 0
+    fi
+    command sleep "$@"
+}
 awk() {
     case "${!#}" in
         /proc/uptime) printf '%s\n' '86400.42 0.00 0.00' | command awk "${@:1:$#-1}" ;;
