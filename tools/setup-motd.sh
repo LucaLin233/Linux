@@ -249,8 +249,6 @@ motd_release_lock() {
     [[ "$failed" == false ]]
 }
 
-motd_snapshot_object_path() { printf '%s/objects/%s\n' "$1" "$2"; }
-
 motd_reset_snapshot_metadata() {
     MOTD_SNAPSHOT_STATE=(); MOTD_SNAPSHOT_UID=(); MOTD_SNAPSHOT_GID=(); MOTD_SNAPSHOT_MODE=()
     MOTD_SNAPSHOT_ATIME=(); MOTD_SNAPSHOT_MTIME=(); MOTD_SNAPSHOT_DIGEST=(); MOTD_SNAPSHOT_LINK=()
@@ -274,7 +272,7 @@ motd_validate_snapshot() {
             *)
                 IFS='|' read -r key id state uid gid mode atime mtime digest extra <<< "$line"
                 [[ "$key" == target && -z "$extra" && "$id" == "${MOTD_TARGET_IDS[$target_index]:-}" ]] || return 1
-                object=$(motd_snapshot_object_path "$directory" "$id") || return 1
+                object="$directory/objects/$id"
                 case "$state" in
                     regular)
                         [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ && "$atime" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -314,7 +312,7 @@ motd_target_configuration_is_managed() {
 motd_append_captured_target() {
     local source="$1" id="$2" directory="$3" manifest="$4" force_unknown="$5"
     local object metadata uid gid mode atime mtime dev inode before after digest link
-    object=$(motd_snapshot_object_path "$directory" "$id") || return 1
+    object="$directory/objects/$id"
     motd_snapshot_capture_hook "$id" "$source" || return 1
     if [[ "$force_unknown" == true ]]; then printf 'target|%s|unknown|-|-|-|-|-|-\n' "$id" >> "$manifest" || return 1; return 0; fi
     if [[ -L "$source" ]]; then
@@ -452,7 +450,7 @@ motd_validate_legacy_marker() {
 
 motd_append_legacy_target() {
     local id="$1" kind="$2" path="$3" directory="$4" manifest="$5" object link digest path_after fd_after
-    object=$(motd_snapshot_object_path "$directory" "$id") || return 1
+    object="$directory/objects/$id"
     case "$kind" in
         backup)
             if [[ -L "$path" ]]; then
@@ -547,11 +545,9 @@ motd_import_legacy_snapshot() {
     motd_array_remove_value MOTD_SNAPSHOT_FINAL_PATHS "$final"
 }
 
-motd_pointer_path() { printf '%s/%s.current\n' "$MOTD_STATE_DIR" "$1"; }
-
 motd_read_pointer() {
     local scope="$1" pointer generation
-    pointer=$(motd_pointer_path "$scope") || return 1
+    pointer="$MOTD_STATE_DIR/$scope.current"
     motd_validate_secure_file "$pointer" || return 1
     IFS= read -r generation < "$pointer" || return 1
     [[ "$generation" =~ ^[0-9a-f]{32}$ && "$(wc -l < "$pointer")" == 1 ]] || return 1
@@ -561,7 +557,7 @@ motd_read_pointer() {
 
 motd_read_pointer_or_absent() {
     local pointer
-    pointer=$(motd_pointer_path "$1") || return 1
+    pointer="$MOTD_STATE_DIR/$1.current"
     if [[ ! -e "$pointer" && ! -L "$pointer" ]]; then printf 'absent\n'; else motd_read_pointer "$1"; fi
 }
 
@@ -584,7 +580,7 @@ motd_validate_single_line_stage() {
 
 motd_set_pointer() {
     local scope="$1" generation="$2" pointer stage stage_identity actual
-    pointer=$(motd_pointer_path "$scope") || return 1
+    pointer="$MOTD_STATE_DIR/$scope.current"
     if [[ "$generation" == absent ]]; then
         if [[ -e "$pointer" || -L "$pointer" ]]; then motd_validate_secure_file "$pointer" || return 1; rm -f -- "$pointer" || return 1; fi
         return 0
@@ -1404,7 +1400,7 @@ motd_prepare_snapshot_plan() {
     motd_reset_target_plan
     MOTD_RESTORED_COUNT=0
     for id in "${MOTD_TARGET_IDS[@]}"; do
-        object=$(motd_snapshot_object_path "$snapshot" "$id") || return 1
+        object="$snapshot/objects/$id"
         case "${MOTD_SNAPSHOT_STATE[$id]}" in
             regular)
                 motd_prepare_regular_stage "$id" "$object" "${MOTD_SNAPSHOT_UID[$id]}" "${MOTD_SNAPSHOT_GID[$id]}" "${MOTD_SNAPSHOT_MODE[$id]}" "${MOTD_SNAPSHOT_ATIME[$id]}" "${MOTD_SNAPSHOT_MTIME[$id]}" "${MOTD_SNAPSHOT_DIGEST[$id]}" || return 1
@@ -1542,7 +1538,7 @@ motd_cleanup_new_state_directory() {
 motd_ensure_snapshot_pointer() {
     local scope="$1" result=0 unknown=false
     motd_read_pointer "$scope" >/dev/null 2>&1 && return 0
-    local pointer; pointer=$(motd_pointer_path "$scope") || return 1
+    local pointer; pointer="$MOTD_STATE_DIR/$scope.current"
     [[ ! -e "$pointer" && ! -L "$pointer" ]] || return 1
     motd_import_legacy_snapshot "$scope" || result=$?
     case "$result" in
