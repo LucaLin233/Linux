@@ -1993,7 +1993,6 @@ motd_profile_wrapped() {
     create_fixture "$root"
     export_paths "$root"
     load_motd
-    : > "$records"
     prof_enter() {
         local t=${EPOCHREALTIME/./}
         depth=$((depth + 1))
@@ -2046,8 +2045,9 @@ if [[ -n "${CI:-}" ]]; then
         profile_wrap_root="$TEST_DIR/profile-wrapped-root"
         profile_records="$TEST_DIR/profile.records"
         trap 'command rm -rf "$profile_base_root" "$profile_wrap_root" "$profile_records"' EXIT
-        motd_profile_unwrapped "$profile_base_root"
-        motd_profile_wrapped "$profile_wrap_root" "$profile_records"
+        : > "$profile_records"
+        ( motd_profile_unwrapped "$profile_base_root" )
+        ( motd_profile_wrapped "$profile_wrap_root" "$profile_records" )
         LC_ALL=C awk -F '\t' '
             { count[$1]++; incl[$1] += $2; excl[$1] += $3 }
             END { for (name in count) printf "PROFILE callee=%s count=%d inclusive_us=%d exclusive_us=%d\n", name, count[name], incl[name], excl[name] }
