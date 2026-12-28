@@ -18,8 +18,7 @@ assert_same() { cmp -s -- "$1" "$2" || fail "$3"; }
 assert_absent() { [[ ! -e "$1" && ! -L "$1" ]] || fail "$2"; }
 
 make_fake_commands() {
-    local bin="$1" TIMEFORMAT="PERF:cloudflare_fake_commands seconds=%R"
-    { time {
+    local bin="$1"
     mkdir -p "$bin"
     cat > "$bin/curl" <<'FAKE'
 #!/usr/bin/env bash
@@ -109,12 +108,9 @@ fi
 exit 0
 FAKE
     chmod 0755 "$bin"/*
-    }; }
 }
 
 new_case() {
-    local TIMEFORMAT="PERF:cloudflare_new_case seconds=%R"
-    { time {
     CASE_DIR="$TEST_DIR/case"
     rm -rf "$CASE_DIR"
     mkdir -p "$CASE_DIR"
@@ -125,8 +121,6 @@ new_case() {
     chmod 0755 "$CASE_DIR/root" "$CASE_DIR/root/usr" "$CASE_DIR/root/usr/share" \
         "$CASE_DIR/root/usr/share/keyrings" "$CASE_DIR/root/etc" "$CASE_DIR/root/etc/apt" \
         "$CASE_DIR/root/etc/apt/sources.list.d" "$CASE_DIR/root/var" "$CASE_DIR/root/var/lib"
-    make_fake_commands "$CASE_DIR/bin"
-    export PATH="$CASE_DIR/bin:$ORIGINAL_PATH"
     export CLOUDFLARED_TRUST_ANCHOR="$CASE_DIR"
     export CLOUDFLARED_KEYRING="$CASE_DIR/root/usr/share/keyrings/cloudflare-main.gpg"
     export CLOUDFLARED_SOURCE_FILE="$CASE_DIR/root/etc/apt/sources.list.d/cloudflared.list"
@@ -153,7 +147,6 @@ new_case() {
         SCRIPT_SOURCED=1
     fi
     init_runtime_config
-    }; }
 }
 
 set_old_generation() {
@@ -189,10 +182,11 @@ run_failure_case() {
 }
 
 ORIGINAL_PATH=$PATH
+FAKE_BIN="$TEST_DIR/fake-bin"
+make_fake_commands "$FAKE_BIN"
+export PATH="$FAKE_BIN:$ORIGINAL_PATH"
 
 
-TIMEFORMAT="PERF:cloudflare_source_matrix seconds=%R"
-time {
 new_case
 before=$(find "$CASE_DIR/root" -mindepth 1 -printf '%P %y %m\n' | sort)
 repository_source_content > "$CASE_DIR/source-output"
@@ -268,10 +262,7 @@ pass "ordinary source independent subprocess preserves full shell contract"
 CLOUDFLARED_TEST_INTERNALS=1 bash -c 'source "$1"; declare -F configure_repository >/dev/null' _ \
     "$ROOT_DIR/tools/cloudflare_tunnel.sh" || fail "internal source mode unavailable"
 pass "explicit internal source mode exposes test functions"
-}
 
-TIMEFORMAT="PERF:cloudflare_repository_matrix seconds=%R"
-time {
 new_case
 configure_repository || fail "configure before real uninstall failed"
 require_root() { :; }
@@ -691,19 +682,22 @@ find "$CLOUDFLARED_STATE_DIR" -maxdepth 1 -type d -name 'uninstall-*' -print -qu
     fail "managed source backup missing"
 [[ ! -d "$CLOUDFLARED_STATE_DIR.lock" ]] || fail "managed repository removal left lock"
 pass "configure then real repository uninstall removes source and preserves keyring"
-}
 
-TIMEFORMAT="PERF:cloudflare_signal_recovery_matrix seconds=%R"
-time {
 # The uninstall signal matrix is 39 independent cases (3 signals x 13 phases),
 # each building its own fixture, run in HUP, INT, TERM order.
 uninstall_signal_phase_cases() {
-    local signal=$1 phase
+    local signal=$1 phase template="$TEST_DIR/uninstall-signal-template"
     case "$signal" in HUP) expected=129 ;; INT) expected=130 ;; TERM) expected=143 ;; esac
     for phase in before-snapshot-create capture-auto_update_script capture-auto_update_timer capture-legacy_marker lock-acquired before-disable-auto-update after-disable-auto-update before-apt-remove after-apt-remove before-source-remove after-source-remove final-apt-update before-lock-release; do
         new_case
-        set_old_generation
-        configure_repository
+        if [[ ! -d "$template" ]]; then
+            set_old_generation
+            configure_repository
+            cp -a "$CASE_DIR" "$template"
+        else
+            rm -rf "$CASE_DIR"
+            cp -a "$template" "$CASE_DIR"
+        fi
         cp "$CLOUDFLARED_SOURCE_FILE" "$CASE_DIR/expected-source"
         cp "$CLOUDFLARED_REPOSITORY_STATE_DIR/current" "$CASE_DIR/expected-current"
         set +e
@@ -1451,7 +1445,7 @@ for operation in install_cloudflared upgrade_cloudflared; do
     (
         new_case
         trap - EXIT
-        cp "$CASE_DIR/bin/cloudflared" "$APT_BIN"
+        cp "$FAKE_BIN/cloudflared" "$APT_BIN"
         dpkg-query() { [[ "$*" == *'db:Status-Status'* ]] && { printf installed; return 0; }; return 1; }
         timer_enabled=true
         systemctl() {
@@ -1760,10 +1754,7 @@ for dependency_fault in update install; do
     ) > "$TEST_DIR/dependency-$dependency_fault.log" 2>&1 || { cat "$TEST_DIR/dependency-$dependency_fault.log"; fail "dependency $dependency_fault"; }
     pass "missing flock $dependency_fault failure stops updater after recorded repository commit"
 done
-}
 
-TIMEFORMAT="PERF:cloudflare_purge_entrypoint_matrix seconds=%R"
-time {
 entrypoint_output=$(bash -c "$(cat "$ROOT_DIR/tools/cloudflare_tunnel.sh")" cloudflare_tunnel.sh help)
 grep -Fq 'cloudflare_tunnel.sh install' <<< "$entrypoint_output" || fail "bash -c entrypoint broken"
 pass "bash -c entrypoint remains compatible"
@@ -1843,5 +1834,5 @@ pass "failed managed uninstall leaves configuration in place"
     [[ "$start_attempted" == true ]] || fail "existing cloudflared service start was not attempted"
 )
 pass "failure to start the existing cloudflared service propagates"
-}
+
 printf 'All cloudflare wrapper tests passed. PASS=%d\n' "$pass_count"

@@ -25,12 +25,10 @@ pass "$l";
 extract_payload(){ awk '/install -m 0755 \/dev\/stdin .*<<.SCRIPT./{c=1;next}c&&$0=="SCRIPT"{exit}c{print}' "$1";
 }
 load_motd() {
-    local TIMEFORMAT="PERF:motd_load seconds=%R"
-    { time { . "$ROOT_DIR/tools/setup-motd.sh"; }; }
+    . "$ROOT_DIR/tools/setup-motd.sh"
 }
 
-create_fixture(){ local r="$1" e TIMEFORMAT="PERF:motd_fixture seconds=%R"
-{ time {
+create_fixture(){ local r="$1" e
  e="$r/e";
 e+="tc";
 mkdir -m700 "$r" "$e" "$e/update-motd.d" "$r/lock";
@@ -42,7 +40,6 @@ printf old>"$e/update-motd.d/00-custom-welcome";
 chmod 700 "$e/update-motd.d/00-custom-welcome";
 printf uname>"$e/update-motd.d/10-uname";
 chmod 754 "$e/update-motd.d/10-uname";
-}; }
 }
 export_paths(){ local r="$1" e
  e="$r/e";
@@ -316,8 +313,6 @@ widest_line(){
 join_text(){ strip_ansi | tr -d '[:space:]'; }
 
 
-TIMEFORMAT="PERF:motd_layout seconds=%R"
-time {
 # 四区版式：去掉左列标签，正文从第一列起，行尾用默认底补齐到同一面板宽；
 # 三个首面板（主机/资源/平台）之间各留一个整行。
 wide_raw=$(run_stable 80)
@@ -573,10 +568,6 @@ empty_joined=$(printf '%s' "$empty_out" | join_text);
 [[ "$empty_rows" == *"$expected_system"* ]] || fail "release line must survive a missing hostname/lscpu";
 [[ "$empty_joined" != *"（）"* ]] || fail "payload printed empty parentheses";
 pass "payload falls back when CPU metadata and hostname are unavailable"
-}
-
-TIMEFORMAT="PERF:motd_transaction_matrix seconds=%R"
-time {
 (
  r="$TEST_DIR/source";
 mkdir -m700 "$r" "$r/lock";
@@ -987,11 +978,24 @@ for signal_name in HUP INT TERM; do
 )
 done
 
-for pending_phase in pending-create pending-write pending-chown pending-chmod pending-publish; do
+installed_root="$TEST_DIR/installed-template"
 (
-    root="$TEST_DIR/pending-failure-$pending_phase"; create_fixture "$root"; export_paths "$root"
+    create_fixture "$installed_root"
+    export_paths "$installed_root"
     load_motd
     motd_run_locked_operation install
+)
+prepare_installed_root() {
+    local root="$1"
+    cp -a "$installed_root" "$root" || return 1
+    export_paths "$root" || return 1
+    load_motd
+}
+
+for pending_phase in pending-create pending-write pending-chown pending-chmod pending-publish; do
+(
+    root="$TEST_DIR/pending-failure-$pending_phase"
+    prepare_installed_root "$root"
     before=$(target_hash "$root"); before_generations=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_transaction_phase_hook() { [[ "$1" != "$pending_phase" ]]; }
     assert_fail "pending $pending_phase failure returns nonzero" motd_run_locked_operation install
@@ -1006,8 +1010,8 @@ done
 
 for pending_kind in broken-symlink symlink directory fifo mode owner gid; do
 (
-    root="$TEST_DIR/pending-kind-$pending_kind"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/pending-kind-$pending_kind"
+    prepare_installed_root "$root"
     pending="$MOTD_STATE_DIR/pending"
     case "$pending_kind" in
         broken-symlink) ln -s "$root/missing" "$pending" ;;
@@ -1309,8 +1313,8 @@ done
 
 for building_phase in transaction-snapshot-building capture-motd capture-issue_net capture-motd_news snapshot-commit transaction-final-move; do
 (
-    root="$TEST_DIR/building-fail-$building_phase"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/building-fail-$building_phase"
+    prepare_installed_root "$root"
     before=$(target_hash "$root"); before_pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"; before_count=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_transaction_phase_hook() { case "$building_phase:$1" in transaction-snapshot-building:transaction-snapshot-building|snapshot-commit:snapshot-commit|transaction-final-move:transaction-final-move) return 1 ;; esac; return 0; }
     motd_snapshot_capture_hook() { [[ "$MOTD_TRANSACTION_LIFECYCLE" == building ]] || return 0; case "$building_phase:$1" in capture-motd:motd|capture-issue_net:issue_net|capture-motd_news:motd_news) return 1 ;; esac; return 0; }
@@ -1385,8 +1389,8 @@ done
 for hidden_location in transactions generations root; do
     for hidden_kind in file symlink fifo dir; do
     (
-        root="$TEST_DIR/hidden-$hidden_location-$hidden_kind"; create_fixture "$root"; export_paths "$root"
-        load_motd; motd_run_locked_operation install
+        root="$TEST_DIR/hidden-$hidden_location-$hidden_kind"
+        prepare_installed_root "$root"
         case "$hidden_location" in transactions) parent="$MOTD_TRANSACTION_PARENT" ;; generations) parent="$MOTD_STATE_DIR/generations" ;; root) parent="$MOTD_STATE_DIR" ;; esac
         object="$parent/.evil-$hidden_kind"
         case "$hidden_kind" in file) printf evil > "$object" ;; symlink) ln -s "$root/missing" "$object" ;; fifo) mkfifo "$object" ;; dir) mkdir "$object" ;; esac
@@ -1418,11 +1422,7 @@ done
     if grep -Eq "stat .*%F|regular file|regular empty file|symbolic link" "$transaction_block"; then fail "MOTD transaction depends on localized stat type text"; fi
     pass "MOTD transaction avoids localized stat type text"
 )
-}
 
-TIMEFORMAT="PERF:motd_recovery_matrix seconds=%R"
-time {
-# Localized restore, dependency preflight, noop/group rollback, legacy and cleanup matrices.
 (
     root="$TEST_DIR/locale-types"; create_fixture "$root"; export_paths "$root"
     printf outside > "$root/outside"; rm -f "$MOTD_ETC_ROOT/issue"; ln -s "$root/outside" "$MOTD_ETC_ROOT/issue"
@@ -1512,7 +1512,8 @@ done
 
 for illegal_legacy_name in motd.previous-unknown issue.previous-unknown motd.invalid-backup evil.initial-backup; do
 (
-    root="$TEST_DIR/legacy-name-${illegal_legacy_name//[^a-zA-Z0-9]/-}"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/legacy-name-${illegal_legacy_name//[^a-zA-Z0-9]/-}"
+    prepare_installed_root "$root"
     object="$MOTD_STATE_DIR/$illegal_legacy_name"; printf invalid > "$object"; chmod 0600 "$object"; before=$(target_hash "$root"); pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"
     assert_fail "illegal legacy name $illegal_legacy_name rejected" motd_run_locked_operation install
     assert_eq "$before" "$(target_hash "$root")" "illegal legacy name $illegal_legacy_name preserves targets"
@@ -1523,7 +1524,9 @@ done
 
 for legacy_backup_kind in directory fifo socket writable wrong-owner wrong-gid device; do
 (
-    root="$TEST_DIR/legacy-backup-$legacy_backup_kind"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install; object="$MOTD_STATE_DIR/motd.initial-backup"
+    root="$TEST_DIR/legacy-backup-$legacy_backup_kind"
+    prepare_installed_root "$root"
+    object="$MOTD_STATE_DIR/motd.initial-backup"
     case "$legacy_backup_kind" in
         directory) mkdir "$object" ;; fifo) mkfifo "$object" ;;
         socket) if command -v python3 >/dev/null 2>&1; then python3 - "$object" <<'PY'
@@ -1547,7 +1550,9 @@ done
 for legacy_marker_name in motd.initial-absent issue.initial-unknown motd.previous-absent; do
     for legacy_marker_kind in symlink directory fifo writable; do
     (
-        root="$TEST_DIR/legacy-marker-${legacy_marker_name//[^a-zA-Z0-9]/-}-$legacy_marker_kind"; create_fixture "$root"; export_paths "$root"; load_motd; motd_run_locked_operation install; object="$MOTD_STATE_DIR/$legacy_marker_name"
+        root="$TEST_DIR/legacy-marker-${legacy_marker_name//[^a-zA-Z0-9]/-}-$legacy_marker_kind"
+        prepare_installed_root "$root"
+        object="$MOTD_STATE_DIR/$legacy_marker_name"
         case "$legacy_marker_kind" in symlink) ln -s "$root/missing" "$object" ;; directory) mkdir "$object" ;; fifo) mkfifo "$object" ;; writable) printf bad > "$object"; chmod 0666 "$object" ;; esac
         before=$(target_hash "$root"); pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"
         assert_fail "legacy marker $legacy_marker_name $legacy_marker_kind rejected" motd_run_locked_operation install
@@ -1588,10 +1593,6 @@ for rollback_impl in tool module; do
 done
 
 
-}
-
-TIMEFORMAT="PERF:motd_login_matrix seconds=%R"
-time {
 # === 中文上次登录 hook（--last-login、PAM 插入、单一 sshd drop-in）===
 # 全部在合成 fixture 内，不读真实 lastlog、不碰现役服务。
 mkdir "$TEST_DIR/login-bin"
@@ -1923,5 +1924,4 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     assert_eq original "$(cat "$MOTD_ETC_ROOT/motd")" "legacy snapshot restore keeps working"
     pass "legacy snapshot without hook state restores cleanly"
 )
-}
 printf 'All MOTD rollback final validation tests passed.\n'
