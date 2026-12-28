@@ -992,10 +992,13 @@ installed_root="$TEST_DIR/installed-template"
     load_motd
     motd_run_locked_operation install
 )
-prepare_installed_root() {
+copy_installed_root() {
     local root="$1"
-    cp -a "$installed_root" "$root" || return 1
-    export_paths "$root" || return 1
+    cp -a "$installed_root" "$root" || exit 1
+    export_paths "$root" || exit 1
+}
+prepare_installed_root() {
+    copy_installed_root "$1"
     load_motd
 }
 
@@ -1045,8 +1048,8 @@ done
 
 for journal_case in pending-directory journal-transaction generation-scope generation-missing old-new-mix; do
 (
-    root="$TEST_DIR/journal-$journal_case"; create_fixture "$root"; export_paths "$root"
-    bash -c '. "$1"; motd_run_locked_operation install' _ "$ROOT_DIR/tools/setup-motd.sh"
+    root="$TEST_DIR/journal-$journal_case"
+    copy_installed_root "$root"
     rc=0
     if [[ "$journal_case" == pending-directory || "$journal_case" == journal-transaction ]]; then
         bash "$TEST_DIR/kill-pending-child.sh" "$ROOT_DIR/tools/setup-motd.sh" >/dev/null 2>&1 || rc=$?
@@ -1158,8 +1161,8 @@ done
 )
 
 (
-    root="$TEST_DIR/generation-commit-failure"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/generation-commit-failure"
+    prepare_installed_root "$root"
     before_count=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_target_commit_hook() { [[ "$2" != issue_net ]]; }
     assert_fail "target commit failure returns nonzero for generation cleanup" motd_run_locked_operation install
@@ -1193,8 +1196,8 @@ done
 
 
 (
-    root="$TEST_DIR/cleanup-old-generation-failure"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/cleanup-old-generation-failure"
+    prepare_installed_root "$root"
     old_previous=$(cat "$MOTD_STATE_DIR/previous.current"); blocked="$MOTD_STATE_DIR/generations/$old_previous"
     motd_cleanup_path_hook() { [[ "$1" != "$blocked" ]]; }
     assert_fail "old previous generation delete failure returns nonzero" motd_run_locked_operation install
@@ -1207,8 +1210,8 @@ done
 )
 
 (
-    root="$TEST_DIR/cleanup-rollback-generation-failure"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/cleanup-rollback-generation-failure"
+    prepare_installed_root "$root"
     current_initial=$(cat "$MOTD_STATE_DIR/initial.current"); current_previous=$(cat "$MOTD_STATE_DIR/previous.current")
     motd_cleanup_path_hook() {
         local name=${1##*/}
@@ -1251,8 +1254,8 @@ for hook_case in content-motd mode-issue_net inode-motd_news type-issue_net; do
 done
 
 (
-    root="$TEST_DIR/hook-rollback-stage"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/hook-rollback-stage"
+    prepare_installed_root "$root"
     before=$(target_hash "$root")
     motd_target_commit_hook() { [[ "$2" != issue_net ]]; }
     motd_rollback_hook() { [[ "$1" != motd ]] || printf tampered > "${MOTD_TARGET_STAGE[motd]}"; return 0; }
@@ -1266,8 +1269,8 @@ done
 
 for pointer_case in old-generation other-generation extra-line inode; do
 (
-    root="$TEST_DIR/pointer-hook-$pointer_case"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/pointer-hook-$pointer_case"
+    prepare_installed_root "$root"
     before=$(target_hash "$root"); old_pointer=$(cat "$MOTD_STATE_DIR/previous.current"); before_count=$(generation_count "$MOTD_STATE_DIR/generations")
     motd_snapshot_commit_hook() {
         local scope="$1" generation="$2" kind="$3" stage other source
@@ -1296,8 +1299,8 @@ done
 
 for pending_hook_case in id extra-line inode; do
 (
-    root="$TEST_DIR/pending-hook-$pending_hook_case"; create_fixture "$root"; export_paths "$root"
-    load_motd; motd_run_locked_operation install
+    root="$TEST_DIR/pending-hook-$pending_hook_case"
+    prepare_installed_root "$root"
     before=$(target_hash "$root")
     motd_transaction_phase_hook() {
         local phase="$1" stage
@@ -1334,8 +1337,8 @@ for building_phase in transaction-snapshot-building capture-motd capture-issue_n
 )
     for signal_name in HUP INT TERM; do
     (
-        root="$TEST_DIR/building-$building_phase-$signal_name"; create_fixture "$root"; export_paths "$root"
-        bash -c '. "$1"; motd_run_locked_operation install' _ "$ROOT_DIR/tools/setup-motd.sh"
+        root="$TEST_DIR/building-$building_phase-$signal_name"
+        copy_installed_root "$root"
         before=$(target_hash "$root"); before_pointers="$(cat "$MOTD_STATE_DIR/initial.current")|$(cat "$MOTD_STATE_DIR/previous.current")"; before_count=$(generation_count "$MOTD_STATE_DIR/generations")
         rc=0
         env --default-signal=HUP,INT,TERM FAIL_PHASE="$building_phase" SIGNAL_NAME="$signal_name" bash "$TEST_DIR/building-signal-child.sh" "$ROOT_DIR/tools/setup-motd.sh" >/dev/null 2>&1 || rc=$?
