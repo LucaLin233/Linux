@@ -1956,4 +1956,102 @@ login_payload() { COLUMNS=80 PAM_USER="$1" PATH="$TEST_DIR/login-bin:$PATH" bash
     assert_eq original "$(cat "$MOTD_ETC_ROOT/motd")" "legacy snapshot restore keeps working"
     pass "legacy snapshot without hook state restores cleanly"
 )
+
+motd_profile_now_us() { REPLY=$((10#${EPOCHREALTIME/./})); }
+
+motd_profile_timed() {
+    local label="$1" started finished status=0
+    shift
+    motd_profile_now_us; started=$REPLY
+    "$@" || status=$?
+    motd_profile_now_us; finished=$REPLY
+    printf 'PROFILE wrapped label=%s elapsed_us=%s status=%s\n' "$label" "$((finished - started))" "$status"
+}
+
+motd_profile_unwrapped() {
+    local root="$1" started finished
+    create_fixture "$root"
+    export_paths "$root"
+    load_motd
+    motd_profile_now_us; started=$REPLY
+    motd_run_locked_operation install
+    motd_profile_now_us; finished=$REPLY
+    printf 'PROFILE baseline label=install-first elapsed_us=%s\n' "$((finished - started))"
+    motd_profile_now_us; started=$REPLY
+    motd_run_locked_operation install
+    motd_profile_now_us; finished=$REPLY
+    printf 'PROFILE baseline label=install-repeat elapsed_us=%s\n' "$((finished - started))"
+    motd_profile_now_us; started=$REPLY
+    motd_run_locked_operation restore previous
+    motd_profile_now_us; finished=$REPLY
+    printf 'PROFILE baseline label=restore-previous elapsed_us=%s\n' "$((finished - started))"
+}
+
+motd_profile_wrapped() {
+    local root="$1" records="$2" depth=0 fn cmd
+    local -a starts=() children=()
+    create_fixture "$root"
+    export_paths "$root"
+    load_motd
+    : > "$records"
+    prof_enter() {
+        local t=${EPOCHREALTIME/./}
+        depth=$((depth + 1))
+        starts[$depth]=$((10#$t))
+        children[$depth]=0
+    }
+    prof_leave() {
+        local name="$1" rc="$2" end elapsed child excl
+        end=$((10#${EPOCHREALTIME/./}))
+        elapsed=$((end - starts[$depth]))
+        child=${children[$depth]}
+        excl=$((elapsed - child))
+        printf '%s\t%s\t%s\n' "$name" "$elapsed" "$excl" >> "$records"
+        depth=$((depth - 1))
+        if (( depth > 0 )); then children[$depth]=$((children[$depth] + elapsed)); fi
+        return "$rc"
+    }
+    prof_wrap_fn() {
+        local target="$1"
+        eval "__motd_profile_orig_${target}() $(declare -f "$target" | tail -n +2)"
+        eval "${target}() { prof_enter; local __rc=0; if __motd_profile_orig_${target} \"\$@\"; then __rc=0; else __rc=\$?; fi; prof_leave '${target}' \"\$__rc\"; return \"\$__rc\"; }"
+    }
+    prof_wrap_cmd() {
+        local target="$1"
+        eval "${target}() { prof_enter; local __rc=0; if command ${target} \"\$@\"; then __rc=0; else __rc=\$?; fi; prof_leave 'cmd:${target}' \"\$__rc\"; return \"\$__rc\"; }"
+    }
+    for fn in motd_run_locked_operation motd_install_body motd_restore_body \
+        motd_prepare_state_layout motd_reconcile_state motd_validate_target_parents \
+        motd_begin_transaction motd_capture_snapshot_to_dir motd_validate_snapshot \
+        motd_ensure_snapshot_pointer motd_refresh_previous_snapshot motd_prepare_install_plan \
+        motd_prepare_snapshot_plan motd_prepare_regular_stage motd_commit_target_plan \
+        motd_validate_all_target_stages motd_validate_target_stage motd_complete_transaction \
+        motd_cleanup_replaced_previous_generation motd_write_journal motd_publish_pending \
+        motd_set_pointer motd_login_hook_install motd_login_hook_restore \
+        motd_validate_directory_chain motd_validate_secure_file; do
+        prof_wrap_fn "$fn"
+    done
+    for cmd in stat sha256sum touch chown chmod cat install ln mv rm mkdir cp od flock grep \
+        readlink sed awk tr wc df basename dirname; do
+        prof_wrap_cmd "$cmd"
+    done
+    motd_profile_timed install-first motd_run_locked_operation install
+    motd_profile_timed install-repeat motd_run_locked_operation install
+    motd_profile_timed restore-previous motd_run_locked_operation restore previous
+}
+
+if [[ -n "${CI:-}" ]]; then
+    (
+        profile_base_root="$TEST_DIR/profile-baseline-root"
+        profile_wrap_root="$TEST_DIR/profile-wrapped-root"
+        profile_records="$TEST_DIR/profile.records"
+        trap 'command rm -rf "$profile_base_root" "$profile_wrap_root" "$profile_records"' EXIT
+        motd_profile_unwrapped "$profile_base_root"
+        motd_profile_wrapped "$profile_wrap_root" "$profile_records"
+        LC_ALL=C awk -F '\t' '
+            { count[$1]++; incl[$1] += $2; excl[$1] += $3 }
+            END { for (name in count) printf "PROFILE callee=%s count=%d inclusive_us=%d exclusive_us=%d\n", name, count[name], incl[name], excl[name] }
+        ' "$profile_records" | LC_ALL=C sort -t ' ' -k2,2
+    ) || true
+fi
 printf 'All MOTD rollback final validation tests passed.\n'
