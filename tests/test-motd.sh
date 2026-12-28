@@ -1971,28 +1971,35 @@ for motd_validation_case in permission partial order empty tamper; do
         rm -f "$MOTD_ETC_ROOT/motd" "$MOTD_ETC_ROOT/issue" "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome" "$MOTD_ETC_ROOT/update-motd.d/10-uname"
         scope=initial
     fi
+    if [[ "$motd_validation_case" == order ]]; then
+        # 首两对象内容相同，使摘要列相同；交换输出仅交换路径也必须被拒绝。
+        printf same > "$MOTD_ETC_ROOT/motd"
+        printf same > "$MOTD_ETC_ROOT/issue"
+    fi
     motd_capture_snapshot_to_dir "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl $motd_validation_case capture"
     case "$motd_validation_case" in
         permission)
             chmod 0644 "$snapshot/objects/uname"
-            sha_calls=0
-            sha256sum() { sha_calls=$((sha_calls + 1)); command sha256sum "$@"; }
+            sha256sum() { : > "$root/sha-called"; command sha256sum "$@"; }
             assert_fail "$motd_validation_impl rejects wrong last object mode" motd_validate_snapshot "$snapshot" "$scope" "$generation"
-            assert_eq 0 "$sha_calls" "$motd_validation_impl hashes nothing when last object mode is wrong"
+            [[ ! -e "$root/sha-called" ]] || fail "$motd_validation_impl hashes despite wrong last object mode"
             ;;
         partial)
-            sha256sum() { command sha256sum "${@: -1}"; return 1; }
+            sha256sum() { : > "$root/sha-called"; command sha256sum "${@: -1}"; return 1; }
             assert_fail "$motd_validation_impl rejects partial sha output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/sha-called" ]] || fail "$motd_validation_impl partial sha case never called sha256sum"
             unset -f sha256sum
             stat() {
-                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then command stat "$@" | sed -n 1p; return 1; fi
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then : > "$root/stat-called"; command stat "$@" | sed -n 1p; return 1; fi
                 command stat "$@"
             }
             assert_fail "$motd_validation_impl rejects partial stat output after failure" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/stat-called" ]] || fail "$motd_validation_impl partial stat case never called batch stat"
             unset -f stat
             ;;
         order)
             sha256sum() {
+                : > "$root/sha-called"
                 local output
                 local -a lines=()
                 output=$(command sha256sum "$@") || return 1
@@ -2000,17 +2007,17 @@ for motd_validation_case in permission partial order empty tamper; do
                 printf '%s\n' "${lines[1]}" "${lines[0]}" "${lines[@]:2}"
             }
             assert_fail "$motd_validation_impl rejects out-of-order sha output" motd_validate_snapshot "$snapshot" "$scope" "$generation"
+            [[ -e "$root/sha-called" ]] || fail "$motd_validation_impl order case never called sha256sum"
             ;;
         empty)
-            sha_calls=0; batch_stat_calls=0
-            sha256sum() { sha_calls=$((sha_calls + 1)); return 1; }
+            sha256sum() { : > "$root/sha-called"; return 1; }
             stat() {
-                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then batch_stat_calls=$((batch_stat_calls + 1)); return 1; fi
+                if [[ "$*" == *"%f:%u:%g:%n"* ]]; then : > "$root/stat-called"; return 1; fi
                 command stat "$@"
             }
             motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl accepts empty regular set"
-            assert_eq 0 "$sha_calls" "$motd_validation_impl skips hash for empty regular set"
-            assert_eq 0 "$batch_stat_calls" "$motd_validation_impl skips batch stat for empty regular set"
+            [[ ! -e "$root/sha-called" ]] || fail "$motd_validation_impl hashes empty regular set"
+            [[ ! -e "$root/stat-called" ]] || fail "$motd_validation_impl batch stats empty regular set"
             ;;
         tamper)
             motd_validate_snapshot "$snapshot" "$scope" "$generation" || fail "$motd_validation_impl validates initial snapshot"
@@ -2022,99 +2029,4 @@ for motd_validation_case in permission partial order empty tamper; do
 done
 done
 
-motd_profile_now_us() { REPLY=$((10#${EPOCHREALTIME/./})); }
-
-motd_profile_timed() {
-    local label="$1" started finished status=0
-    shift
-    motd_profile_now_us; started=$REPLY
-    "$@" || status=$?
-    motd_profile_now_us; finished=$REPLY
-    printf 'PROFILE wrapped label=%s elapsed_us=%s status=%s\n' "$label" "$((finished - started))" "$status"
-    return "$status"
-}
-
-motd_profile_unwrapped() {
-    local root="$1" started finished
-    create_fixture "$root"
-    export_paths "$root"
-    load_motd
-    motd_profile_now_us; started=$REPLY
-    motd_run_locked_operation install
-    motd_profile_now_us; finished=$REPLY
-    printf 'PROFILE baseline label=install-first elapsed_us=%s\n' "$((finished - started))"
-    motd_profile_now_us; started=$REPLY
-    motd_run_locked_operation install
-    motd_profile_now_us; finished=$REPLY
-    printf 'PROFILE baseline label=install-repeat elapsed_us=%s\n' "$((finished - started))"
-    motd_profile_now_us; started=$REPLY
-    motd_run_locked_operation restore previous
-    motd_profile_now_us; finished=$REPLY
-    printf 'PROFILE baseline label=restore-previous elapsed_us=%s\n' "$((finished - started))"
-}
-
-motd_profile_wrapped() {
-    local root="$1" records="$2" depth=0 fn cmd
-    local -a starts=()
-    create_fixture "$root"
-    export_paths "$root"
-    load_motd
-    prof_enter() {
-        local t=${EPOCHREALTIME/./}
-        depth=$((depth + 1))
-        starts[$depth]=$((10#$t))
-    }
-    prof_leave() {
-        local name="$1" rc="$2" end elapsed
-        end=$((10#${EPOCHREALTIME/./}))
-        elapsed=$((end - starts[$depth]))
-        printf '%s\t%s\n' "$name" "$elapsed" >> "$records"
-        depth=$((depth - 1))
-        return "$rc"
-    }
-    prof_wrap_fn() {
-        local target="$1"
-        eval "__motd_profile_orig_${target}() $(declare -f "$target" | tail -n +2)"
-        eval "${target}() { prof_enter; local __rc=0; if __motd_profile_orig_${target} \"\$@\"; then __rc=0; else __rc=\$?; fi; prof_leave '${target}' \"\$__rc\"; return \"\$__rc\"; }"
-    }
-    prof_wrap_cmd() {
-        local target="$1"
-        eval "${target}() { prof_enter; local __rc=0; if command ${target} \"\$@\"; then __rc=0; else __rc=\$?; fi; prof_leave 'cmd:${target}' \"\$__rc\"; return \"\$__rc\"; }"
-    }
-    for fn in motd_run_locked_operation motd_install_body motd_restore_body \
-        motd_prepare_state_layout motd_reconcile_state motd_validate_target_parents \
-        motd_begin_transaction motd_capture_snapshot_to_dir motd_validate_snapshot \
-        motd_ensure_snapshot_pointer motd_refresh_previous_snapshot motd_prepare_install_plan \
-        motd_prepare_snapshot_plan motd_prepare_regular_stage motd_commit_target_plan \
-        motd_validate_all_target_stages motd_validate_target_stage motd_complete_transaction \
-        motd_cleanup_replaced_previous_generation motd_write_journal motd_publish_pending \
-        motd_set_pointer motd_login_hook_install motd_login_hook_restore \
-        motd_validate_directory_chain motd_validate_secure_file; do
-        prof_wrap_fn "$fn"
-    done
-    for cmd in stat sha256sum touch chown chmod cat install ln mv rm mkdir cp od flock grep \
-        readlink sed awk tr wc df basename dirname; do
-        prof_wrap_cmd "$cmd"
-    done
-    motd_profile_timed install-first motd_run_locked_operation install
-    motd_profile_timed install-repeat motd_run_locked_operation install
-    motd_profile_timed restore-previous motd_run_locked_operation restore previous
-}
-
-if [[ -n "${CI:-}" ]]; then
-    (
-        profile_base_root="$TEST_DIR/profile-baseline-root"
-        profile_wrap_root="$TEST_DIR/profile-wrapped-root"
-        profile_records="$TEST_DIR/profile.records"
-        trap 'command rm -rf "$profile_base_root" "$profile_wrap_root" "$profile_records"' EXIT
-        : > "$profile_records"
-        ( trap - EXIT; motd_profile_unwrapped "$profile_base_root" )
-        ( trap - EXIT; motd_profile_wrapped "$profile_wrap_root" "$profile_records" )
-        [[ -s "$profile_records" ]] || { printf 'PROFILE error=empty-records\n' >&2; exit 1; }
-        LC_ALL=C awk -F '\t' '
-            { count[$1]++; incl[$1] += $2 }
-            END { for (name in count) printf "PROFILE callee=%s count=%d inclusive_us=%d\n", name, count[name], incl[name] }
-        ' "$profile_records" | LC_ALL=C sort -t ' ' -k2,2
-    )
-fi
 printf 'All MOTD rollback final validation tests passed.\n'
