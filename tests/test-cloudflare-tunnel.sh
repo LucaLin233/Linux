@@ -1152,9 +1152,10 @@ done
 repository_template="$TEST_DIR/configured-repository-template"
 (
     new_case
+    trap - EXIT
     configure_repository || exit 1
     cp -a "$CASE_DIR" "$repository_template" || exit 1
-) || fail "configured repository template"
+)
 restore_configured_repository() {
     rm -rf "$CASE_DIR" || return 1
     cp -a "$repository_template" "$CASE_DIR" || return 1

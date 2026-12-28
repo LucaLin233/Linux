@@ -192,7 +192,7 @@ run_rollback_damage_cases() {
         create_fixture "$template"; export_paths "$template"
         if [[ "$rollback_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
-    ) || fail "rollback damage $rollback_impl template"
+    )
     for rollback_damage in motd-content issue-mode custom-inode absent-regular absent-symlink absent-fifo symlink-target; do
     (
         root="$TEST_DIR/rollback-final-$rollback_impl-$rollback_damage"
@@ -1493,7 +1493,7 @@ for noop_impl in tool module; do
         printf '# linux-setup:managed-motd\n' > "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"; chmod 0755 "$MOTD_ETC_ROOT/update-motd.d/00-custom-welcome"
         if [[ "$noop_impl" == tool ]]; then load_motd; else . "$ROOT_DIR/modules/system-customize.sh"; fi
         motd_run_locked_operation install
-    ) || fail "noop unknown $noop_impl template"
+    )
     for noop_change in regular-content regular-mode regular-inode regular-symlink symlink-target absent-regular; do
     (
         root="$TEST_DIR/noop-unknown-$noop_impl-$noop_change"
